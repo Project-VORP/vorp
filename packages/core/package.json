@@ -1,0 +1,22 @@
+{
+  "name": "@vorp/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "tsc && node test/delta.test.mjs && node test/engine.test.mjs && node test/engine-scale.test.mjs && node test/engine-regress.test.mjs && node test/engine-timing.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

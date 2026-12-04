@@ -1,0 +1,26 @@
+# Training-time only. None of these ship inside the desktop app — that uses ONNX runtime.
+# Pinned to specific versions so a fresh `pip install -r requirements.txt` reproduces.
+
+# Core ML
+torch==2.4.1
+numpy==1.26.4
+scikit-learn==1.5.2
+
+# Embeddings (small encoder models)
+sentence-transformers==3.1.1     # MiniLM ~80 MB
+# open-clip-torch==2.26.1        # uncomment when image embeddings start (~150-600 MB depending on model)
+
+# Data
+pandas==2.2.3
+pyarrow==17.0.0                   # parquet IO
+
+# ONNX export
+onnx==1.16.2
+onnxruntime==1.19.2               # for sanity-checking exports
+
+# Training utilities
+tqdm==4.66.5
+matplotlib==3.9.2                 # eval plots
+
+# API client for fetch_history.py
+requests==2.32.3

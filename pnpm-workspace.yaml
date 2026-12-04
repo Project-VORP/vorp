@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "workers/*"
+  # The mobile app was an experiment and is not shipped; keep it out of
+  # installs so its dependency advisories do not affect the real products.
+  - "!apps/mobile"

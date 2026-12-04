@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <title>Project Vorp</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&display=swap" rel="stylesheet" />
+  </head>
+  <body style="background:#161618">
+    <!-- Loading screen — visible instantly, hidden once React mounts.
+         Background matches the React splashEl (#161618 charcoal) so
+         the transition between the two is invisible to the user. Shows the
+         VORP logo (no text), matching the React splash exactly. -->
+    <div id="vorp-boot" style="position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:#161618;">
+      <img src="/logo-splash.png" alt="VORP" width="120" style="height:auto;user-select:none;-webkit-user-drag:none;" draggable="false" />
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

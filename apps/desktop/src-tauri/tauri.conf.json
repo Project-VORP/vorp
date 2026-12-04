@@ -1,0 +1,88 @@
+{
+  "$schema": "https://raw.githubusercontent.com/nicedoc/open/master/schemas/tauri-conf.json",
+  "productName": "VORP",
+  "version": "0.9.22",
+  "identifier": "com.vorp.app",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "VORP",
+        "url": "app.html",
+        "width": 720,
+        "height": 500,
+        "minWidth": 720,
+        "minHeight": 440,
+        "center": true,
+        "resizable": false,
+        "fullscreen": false,
+        "maximizable": true,
+        "transparent": false,
+        "decorations": false,
+        "dragDropEnabled": true
+      },
+      {
+        "label": "send-popup",
+        "title": "VORP",
+        "url": "send-popup.html",
+        "width": 320,
+        "height": 96,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "fullscreen": false,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://api.fontshare.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.fontshare.com; img-src 'self' data: blob: https:; connect-src 'self' ipc: http://ipc.localhost https://projectvorp.com https://*.projectvorp.com wss://*.projectvorp.com https://vorp-signal.adtyapnda.workers.dev wss://vorp-signal.adtyapnda.workers.dev https://*.amazonaws.com https://api.github.com; media-src 'self' blob: data: https://*.amazonaws.com https://projectvorp.com; frame-src blob: data: https://*.amazonaws.com https://projectvorp.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'",
+      "dangerousDisableAssetCspModification": ["style-src"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper" }
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "icons/icon.png",
+      "icons/icon-dot.png"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDczMDkzNTQ1NTgyMDg2RjMKUldUemhpQllSVFVKYzEwbnBlNzFHeXpmSFl4d3lxVVdtMTlKVEdGNXhkZUtJRXc2Q2NIQkFENEMK",
+      "endpoints": [
+        "https://raw.githubusercontent.com/Project-VORP/vorp-releases/main/latest.json",
+        "https://cdn.jsdelivr.net/gh/Project-VORP/vorp-releases@main/latest.json"
+      ],
+      "windows": { "installMode": "quiet" }
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["vorp"]
+      }
+    }
+  }
+}

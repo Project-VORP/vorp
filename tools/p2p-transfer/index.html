@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P2P Transfer</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: #0d0d0d;
+      color: #e5e5e5;
+      min-height: 100vh;
+      padding: 32px 24px;
+    }
+
+    h1 { font-size: 1.4rem; font-weight: 700; letter-spacing: 2px; margin-bottom: 4px; }
+    h2 { font-size: .85rem; font-weight: 600; letter-spacing: 1px; text-transform: uppercase;
+         color: #888; margin-bottom: 12px; }
+
+    .container { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+
+    .card {
+      background: #181818;
+      border: 1px solid #2a2a2a;
+      border-radius: 12px;
+      padding: 20px 24px;
+    }
+
+    .status-bar {
+      font-size: .8rem;
+      color: #aaa;
+      padding: 8px 12px;
+      background: #111;
+      border-radius: 8px;
+      margin-bottom: 8px;
+    }
+
+    textarea {
+      width: 100%;
+      height: 80px;
+      background: #111;
+      border: 1px solid #333;
+      border-radius: 8px;
+      color: #e5e5e5;
+      font-size: .75rem;
+      font-family: monospace;
+      padding: 8px 10px;
+      resize: vertical;
+    }
+
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+
+    button {
+      padding: 8px 18px;
+      border-radius: 8px;
+      border: none;
+      cursor: pointer;
+      font-size: .8rem;
+      font-weight: 600;
+      letter-spacing: .5px;
+      transition: opacity .15s;
+    }
+    button:disabled { opacity: .4; cursor: not-allowed; }
+    button:hover:not(:disabled) { opacity: .85; }
+
+    .btn-primary { background: #3b82f6; color: #fff; }
+    .btn-secondary { background: #374151; color: #d1d5db; }
+    .btn-success  { background: #16a34a; color: #fff; }
+
+    label.file-label {
+      display: inline-block;
+      padding: 8px 18px;
+      border-radius: 8px;
+      background: #374151;
+      color: #d1d5db;
+      font-size: .8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    input[type=file] { display: none; }
+
+    .progress-wrap {
+      margin-top: 14px;
+    }
+
+    .progress-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 6px;
+    }
+
+    .progress-label { font-size: .8rem; color: #aaa; }
+    .progress-pct   { font-size: .8rem; font-weight: 700; }
+    .progress-speed { font-size: .85rem; font-weight: 700; color: #60a5fa; }
+
+    .bar-bg {
+      height: 8px;
+      background: #2a2a2a;
+      border-radius: 99px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #3b82f6, #60a5fa);
+      border-radius: 99px;
+      width: 0%;
+      transition: width .3s ease;
+    }
+
+    .bar-fill.recv { background: linear-gradient(90deg, #16a34a, #4ade80); }
+
+    .info-line {
+      font-size: .72rem;
+      color: #555;
+      margin-top: 6px;
+      font-family: monospace;
+    }
+
+    .log-panel {
+      background: #0d0d0d;
+      border: 1px solid #222;
+      border-radius: 8px;
+      padding: 10px 14px;
+      max-height: 160px;
+      overflow-y: auto;
+      font-size: .73rem;
+      font-family: monospace;
+      color: #888;
+    }
+
+    .log-panel div { padding: 1px 0; }
+
+    .divider {
+      border: none;
+      border-top: 1px solid #222;
+      margin: 12px 0;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: .65rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 99px;
+      background: #1e3a5f;
+      color: #60a5fa;
+      letter-spacing: .5px;
+      margin-left: 8px;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <div>
+      <h1>P2P FILE TRANSFER <span class="badge">WebRTC</span></h1>
+      <p style="font-size:.78rem;color:#555;margin-top:4px;">
+        adaptive multipath · FEC · congestion control · multi-source swarm
+      </p>
+      <div style="display:flex;gap:16px;margin-top:10px;font-size:.78rem;">
+        <label style="color:#aaa;cursor:pointer;">
+          <input type="radio" name="mode" id="modeStd" checked style="margin-right:4px;">
+          Standard <span style="color:#555">(4ch)</span>
+        </label>
+        <label style="color:#60a5fa;cursor:pointer;">
+          <input type="radio" name="mode" id="modeMp" style="margin-right:4px;">
+          Multipath <span style="color:#555">(8ch · WiFi+cellular)</span>
+        </label>
+        <label style="color:#4ade80;cursor:pointer;">
+          <input type="radio" name="mode" id="modeSwarm" style="margin-right:4px;">
+          Swarm <span style="color:#555">(multi-source)</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Status -->
+    <div class="status-bar" id="status">Not connected</div>
+
+    <!-- ── Signaling ── -->
+    <div class="card">
+      <h2>1. Connect</h2>
+
+      <p style="font-size:.78rem;color:#666;margin-bottom:12px;">
+        <strong>Sender</strong>: click <em>Create Offer</em>, copy the JSON, send to receiver.<br>
+        <strong>Receiver</strong>: paste offer, click <em>Create Answer</em>, copy answer back to sender.<br>
+        <strong>Sender</strong>: paste answer, click <em>Apply Answer</em>.
+      </p>
+
+      <textarea id="offerBox"  placeholder="Offer JSON (sender creates, receiver pastes)"></textarea>
+      <textarea id="answerBox" placeholder="Answer JSON (receiver creates, sender pastes)" style="margin-top:8px;"></textarea>
+
+      <div class="row">
+        <button class="btn-primary"   id="btnOffer">   Create Offer</button>
+        <button class="btn-secondary" id="btnAnswer">  Create Answer</button>
+        <button class="btn-success"   id="btnConnect"> Apply Answer</button>
+      </div>
+    </div>
+
+    <!-- ── Send ── -->
+    <div class="card">
+      <h2>2. Send File</h2>
+
+      <div class="row" style="align-items:center;">
+        <label class="file-label" for="fileInput">Choose File</label>
+        <input  type="file" id="fileInput" />
+        <button class="btn-primary" id="btnSend" disabled>Send</button>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-header">
+          <span class="progress-label">Upload</span>
+          <span class="progress-speed" id="sendSpeed">—</span>
+          <span class="progress-pct"   id="sendPct">0%</span>
+        </div>
+        <div class="bar-bg"><div class="bar-fill" id="sendBar"></div></div>
+        <div class="info-line" id="sendInfo">—</div>
+      </div>
+    </div>
+
+    <!-- ── Receive ── -->
+    <div class="card">
+      <h2>3. Receive Progress</h2>
+      <div class="progress-wrap">
+        <div class="progress-header">
+          <span class="progress-label">Download</span>
+          <span class="progress-speed" id="recvSpeed">—</span>
+          <span class="progress-pct"   id="recvPct">0%</span>
+        </div>
+        <div class="bar-bg"><div class="bar-fill recv" id="recvBar"></div></div>
+        <div class="info-line" id="recvInfo">—</div>
+      </div>
+    </div>
+
+    <!-- ── Log ── -->
+    <div class="card">
+      <h2>Log</h2>
+      <div class="log-panel" id="log"></div>
+    </div>
+
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,61 @@
+name = "vorp-api"
+main = "src/index.ts"
+# nodejs_compat populates process.env from [vars] + secrets and provides
+# node:crypto etc. for jsonwebtoken / aws-sdk. Date must be recent enough that
+# process.env is populated at module scope (db.ts/auth.ts read it on import).
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+# Smaller bundle = faster cold starts (the AWS SDK is most of it).
+minify = true
+
+# Smart Placement: every request makes 1+ DynamoDB/S3 round trips to
+# us-east-1, so running the Worker near AWS beats running it near the user.
+[placement]
+mode = "smart"
+
+# Reuse the Express route files unchanged: `express` resolves to the shim.
+[alias]
+express = "./src/express-shim.ts"
+
+# Non-secret config. Table names + region match the current DynamoDB setup.
+# Secrets (JWT_SECRET, VORP_AWS_KEY_ID, VORP_AWS_SECRET,
+# CF_TURN_KEY_ID, CF_TURN_API_KEY) are set via `wrangler secret put`, NOT here.
+[vars]
+# Apps older than this install the latest update right away (security fixes).
+# 0.0.0 = no requirement.
+MIN_APP_VERSION = "0.0.0"
+VORP_AWS_REGION = "us-east-1"
+QUEUE_BUCKET = "vorp-file-queue"
+QUEUE_TABLE = "vorp-file-queue"
+USERS_TABLE = "vorp-users"
+FRIENDS_TABLE = "vorp-friends"
+TRANSFERS_TABLE = "vorp-transfers"
+NODE_ENV = "production"
+
+# Cutover (2026-05-21): projectvorp.com is on Cloudflare (zone active). This
+# route sends /api/* to the Worker; everything else falls through to the
+# Netlify origin (proxied apex). Rollback = comment this out + redeploy.
+[[routes]]
+pattern = "projectvorp.com/api/*"
+zone_name = "projectvorp.com"
+
+# Hidden owner console. The path /admin is not secret; the secret is the
+# token segment after it (/admin/<ADMIN_SECRET>), checked at runtime against
+# the ADMIN_SECRET Worker secret. Anything else under /admin returns 404.
+[[routes]]
+pattern = "projectvorp.com/admin/*"
+zone_name = "projectvorp.com"
+
+# vorpit.com is the public site (SEO) since 2026-11-07. Its /api goes to the
+# same Worker so the landing pages keep same-origin /api calls.
+[[routes]]
+pattern = "vorpit.com/api/*"
+zone_name = "vorpit.com"
+
+[[routes]]
+pattern = "www.vorpit.com/api/*"
+zone_name = "vorpit.com"
+
+# Hourly workspace cleanup (see scheduled() in src/index.ts).
+[triggers]
+crons = ["17 * * * *"]

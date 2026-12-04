@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<title>VORP — Sign in with a passkey</title>
+<style>
+  :root { color-scheme: dark; --bg:#1a1a1a; --fg:#fff; --dim:#9a9aa2; --accent:#3b82f6; --danger:#ef4444; --card:#1f1f24; }
+  html,body { background:var(--bg); color:var(--fg); margin:0; padding:0; font-family:"Archivo","Helvetica Neue",Helvetica,Arial,sans-serif; min-height:100vh; }
+  .wrap { max-width:420px; margin:0 auto; padding:48px 20px; }
+  .card { background:var(--card); border:1px solid #2a2a2e; border-radius:16px; padding:28px 26px; text-align:center; }
+  .logo { font-weight:800; letter-spacing:6px; font-size:18px; margin-bottom:18px; }
+  h1 { font-size:20px; font-weight:700; margin:0 0 10px; }
+  p { color:var(--dim); font-size:13px; line-height:1.5; margin:0 0 18px; }
+  button { width:100%; padding:12px 16px; border-radius:10px; border:none; cursor:pointer; font-size:14px; font-family:inherit; font-weight:600; }
+  .primary { background:var(--accent); color:#fff; }
+  .primary:disabled { opacity:.5; cursor:default; }
+  .ghost { background:transparent; color:var(--dim); margin-top:10px; }
+  .err { color:var(--danger); font-size:12px; margin-top:10px; }
+  .ok { color:#10b981; font-size:13px; margin-top:14px; }
+  .spinner { display:inline-block; width:14px; height:14px; border:2px solid #fff3; border-top-color:#fff; border-radius:50%; animation:spin 0.8s linear infinite; vertical-align:-2px; margin-right:6px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="logo">VORP</div>
+    <h1>Sign in with a passkey</h1>
+    <p>
+      Your device will ask you to confirm with Face ID, Touch ID, Windows Hello,
+      or your phone. No password needed.
+    </p>
+    <button id="go" class="primary">Sign in</button>
+    <button id="cancel" class="ghost">Cancel</button>
+    <div id="msg"></div>
+  </div>
+</div>
+<!-- SimpleWebAuthn browser SDK, self-hosted (pinned 13.1.0, verified against the npm registry
+     tarball integrity). No third-party script runs on this page. -->
+<script src="/vendor/simplewebauthn-browser-13.1.0.umd.min.js" integrity="sha384-3bQK5nCPg/hiXo+59WD68bIMLOt9Q7SI9JkXaKXbDPLMMYqTQ8uVcAmt5btMd+X9"></script>
+<script src="/auth/passkey-login.js"></script>
+</body>
+</html>

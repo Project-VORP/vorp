@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "target": "ES2022",
+    // apps/api is an application, not a library — nothing consumes its emitted
+    // .d.ts (workers/api bundles the .ts source via esbuild). Declaration emit
+    // here only produced TS2742 "inferred type not portable" noise under pnpm.
+    "declaration": false,
+    "declarationMap": false
+  },
+  "include": ["src"]
+}

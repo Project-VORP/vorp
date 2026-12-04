@@ -1,0 +1,76 @@
+/* macOS-style dock — borderless, blends into the page surface.
+   No card, no shadow, no contrasting bg. Just floating icons. */
+
+.dock-outer {
+  position: fixed;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9999;
+  display: flex;
+  align-items: flex-end;
+  pointer-events: none;
+}
+
+.dock-panel {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  padding: 0 22px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  user-select: none;
+}
+
+.dock-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+  flex-shrink: 0;
+  transition: color 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  color: rgba(255, 255, 255, 0.55);
+}
+.dock-item:hover,
+.dock-item:focus,
+.dock-item.is-active {
+  color: #fff;
+  outline: none;
+}
+
+.dock-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+/* Force every icon to render at the same fraction of the cell so
+   visual weight stays consistent regardless of the path's
+   complexity. */
+.dock-icon svg {
+  width: 70%;
+  height: 70%;
+  display: block;
+}
+
+.dock-label {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  margin-bottom: -2px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  pointer-events: none;
+}

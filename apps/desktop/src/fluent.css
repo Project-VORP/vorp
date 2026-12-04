@@ -1,0 +1,1062 @@
+/* ─────────────────────────────────────────────────────────────────────
+   fluent.css — VORP design system + Fluent refinements (Tauri only)
+   ───────────────────────────────────────────────────────────────────── */
+
+.is-tauri {
+  /* ── Color tokens — matte black. Pure #000 reads as a void; a
+       slight lift to #0a/0c gives the surface enough variance to
+       feel like a real material under low light. */
+  --v-bg:           #0a0a0a;
+  --v-bg-sidebar:   #0a0a0a;
+  --v-bg-main:      #0c0c0c;
+  --v-bg-elev-1:    #111111;
+  --v-bg-elev-2:    #161616;   /* cards, hovered surfaces */
+
+  --v-fg:           #ffffff;
+  --v-fg-1:         rgba(255, 255, 255, 0.96); /* primary text */
+  --v-fg-2:         rgba(255, 255, 255, 0.70); /* secondary */
+  --v-fg-3:         rgba(255, 255, 255, 0.46); /* muted */
+  --v-fg-4:         rgba(255, 255, 255, 0.28); /* subtle */
+
+  --v-line:         rgba(255, 255, 255, 0.035); /* hairline divider */
+  --v-line-strong:  rgba(255, 255, 255, 0.07);
+
+  --v-hover:        rgba(255, 255, 255, 0.045);
+  --v-hover-2:      rgba(255, 255, 255, 0.08);
+  --v-active:       rgba(255, 255, 255, 0.11);
+
+  --v-accent:       #ffffff;
+  --v-accent-2:     #ffffff;
+  --v-accent-glow:  rgba(255, 255, 255, 0.14);
+  --v-accent-soft:  rgba(255, 255, 255, 0.06);
+  --v-accent-ring:  rgba(255, 255, 255, 0.18);
+
+  --v-danger:       #ff6b6b;
+
+  /* ── Spacing scale ────────────────────────────────────────────── */
+  --v-s1: 4px;
+  --v-s2: 8px;
+  --v-s3: 12px;
+  --v-s4: 16px;
+  --v-s5: 20px;
+  --v-s6: 24px;
+  --v-s7: 32px;
+
+  /* ── Radii — soft rounded corners, matte finish ─────────────── */
+  --v-r1: 4px;
+  --v-r2: 6px;
+  --v-r3: 10px;
+
+  /* ── Type ─────────────────────────────────────────────────────── */
+  --v-t-xs: 11px;
+  --v-t-sm: 12.5px;
+  --v-t-md: 13.5px;
+  --v-t-lg: 15px;
+  --v-t-xl: 22px;
+  --v-t-2xl: 28px;
+
+  /* ── Motion ───────────────────────────────────────────────────── */
+  --v-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --v-fast: 120ms;
+  --v-base: 180ms;
+
+  /* ── Elevation ────────────────────────────────────────────────── */
+  --v-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --v-shadow-2: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --v-shadow-3: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+/* ── Native Windows 11 font ───────────────────────────────────────── */
+.is-tauri, .is-tauri body, .is-tauri #root {
+  font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif !important;
+  font-feature-settings: "ss01", "cv11";
+  -webkit-font-smoothing: antialiased;
+  font-weight: 400;
+}
+
+/* Lighter SVG strokes globally — subtler icons */
+.is-tauri svg [stroke-width="1.5"],
+.is-tauri svg [strokeWidth="1.5"] {
+  stroke-width: 1.25 !important;
+}
+
+/* Sidebar header (top-left) icons get a bolder stroke so they feel
+   like primary navigation, not decorative details. Overrides the
+   global thinning rule above. */
+.is-tauri .vorp-icon-btn svg [stroke-width],
+.is-tauri .vorp-icon-btn svg [strokeWidth] {
+  stroke-width: 2 !important;
+}
+
+/* ── Window structure: solid black piano finish ───────────────────── */
+.is-tauri {
+  background: #1a1a1a !important;
+}
+.is-tauri .app-root,
+.is-tauri .vorp-window {
+  background: #1a1a1a !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  overflow: hidden !important;
+  color: var(--v-fg-1);
+}
+.is-tauri body { overflow: hidden !important; }
+.is-tauri #root { height: 100vh !important; }
+
+/* ── Native Windows 11 title bar buttons ──────────────────────────── */
+.is-tauri .tauri-titlebar {
+  height: 32px !important;
+  background: transparent !important;
+}
+.is-tauri .tauri-titlebar-btn {
+  width: 46px !important;
+  height: 32px !important;
+  border-radius: 0 !important;
+  color: var(--v-fg-2) !important;
+  transition: none !important;
+}
+.is-tauri .tauri-titlebar-btn:hover {
+  background: var(--v-hover) !important;
+}
+.is-tauri .tauri-titlebar-btn.tauri-close {
+  border-top-right-radius: 8px !important;
+}
+.is-tauri .tauri-titlebar-btn.tauri-close:hover {
+  background: #c42b1c !important;
+  color: #fff !important;
+}
+
+/* ── Profile dropdown (acrylic surface) ───────────────────────────── */
+.is-tauri .profile-dropdown {
+  background: rgba(28, 28, 36, 0.88) !important;
+  backdrop-filter: blur(28px) saturate(180%) !important;
+  border: 1px solid var(--v-line-strong) !important;
+  border-radius: var(--v-r2) !important;
+  padding: var(--v-s1) !important;
+  box-shadow: var(--v-shadow-3) !important;
+}
+.is-tauri .profile-dropdown-item {
+  padding: 8px 12px !important;
+  border-radius: var(--v-r1) !important;
+  font-size: var(--v-t-sm) !important;
+  gap: var(--v-s2) !important;
+  color: var(--v-fg-1) !important;
+  display: flex !important;
+  align-items: center !important;
+  width: 100% !important;
+  background: transparent !important;
+  border: none !important;
+  cursor: pointer !important;
+  text-align: left !important;
+  transition: background var(--v-fast) var(--v-ease) !important;
+}
+.is-tauri .profile-dropdown-item:hover {
+  background: var(--v-hover-2) !important;
+}
+.is-tauri .profile-dropdown-item.danger {
+  color: var(--v-danger) !important;
+}
+.is-tauri .profile-dropdown-item.danger:hover {
+  background: rgba(255, 107, 107, 0.10) !important;
+}
+.is-tauri .profile-dropdown-item svg {
+  width: 14px !important;
+  height: 14px !important;
+  flex-shrink: 0 !important;
+  opacity: 0.7;
+}
+.is-tauri .profile-dropdown-divider {
+  height: 1px !important;
+  background: var(--v-line) !important;
+  margin: var(--v-s1) 0 !important;
+}
+
+/* ── Generic buttons (.btn) ───────────────────────────────────────── */
+.is-tauri .btn {
+  font-size: var(--v-t-sm) !important;
+  padding: 7px 14px !important;
+  border-radius: var(--v-r1) !important;
+  font-weight: 500 !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+  transition: none !important;
+}
+.is-tauri .btn-primary {
+  background: var(--v-fg) !important;
+  color: #000 !important;
+  border: none !important;
+}
+.is-tauri .btn-primary:hover {
+  background: rgba(255, 255, 255, 0.88) !important;
+}
+.is-tauri .btn-ghost {
+  background: var(--v-hover) !important;
+  color: var(--v-fg) !important;
+  border: 1px solid var(--v-line-strong) !important;
+}
+.is-tauri .btn-ghost:hover {
+  background: var(--v-hover-2) !important;
+}
+
+/* ── Inputs (default — global form inputs) ────────────────────────── */
+.is-tauri input[type="text"],
+.is-tauri input[type="email"],
+.is-tauri input[type="password"],
+.is-tauri input:not([type]),
+.is-tauri textarea {
+  background: var(--v-hover) !important;
+  border: 1px solid var(--v-line-strong) !important;
+  border-radius: var(--v-r1) !important;
+  padding: 7px 10px !important;
+  font-size: var(--v-t-sm) !important;
+  color: var(--v-fg) !important;
+  transition: none !important;
+}
+.is-tauri input:focus {
+  border-color: var(--v-accent) !important;
+  outline: none !important;
+  box-shadow: 0 0 0 3px var(--v-accent-glow) !important;
+}
+
+/* ── Glass panels (legacy) ────────────────────────────────────────── */
+.is-tauri .glass-panel {
+  background: var(--v-bg-elev-2) !important;
+  border: 1px solid var(--v-line) !important;
+  backdrop-filter: none !important;
+  border-radius: var(--v-r2) !important;
+}
+
+/* ── Section headers (legacy) ─────────────────────────────────────── */
+.is-tauri .section-header {
+  font-size: 10.5px !important;
+  letter-spacing: 1.2px !important;
+  font-weight: 600 !important;
+  color: var(--v-fg-3) !important;
+  text-transform: uppercase !important;
+  margin-bottom: var(--v-s2) !important;
+}
+
+/* ── Auth screen — flat, on-brand with the rest of the app ──────── */
+/* No gloss, no edge highlights, no glass blur, no lift-on-hover.
+   Just the standard app dark surface (#1a1a1a) on a plain dark
+   backdrop. Matches every other panel in VORP. */
+/* v0.9.14: the gray slab era (page #2b2b2b + card #3a3a3a) read faded and
+   boxed. Sign-in is now an open, bright column on the app's matte black:
+   no card, bigger wordmark, inputs carry the structure. */
+.is-tauri .tauri-auth-screen {
+  background: #1a1a1a !important;
+}
+.is-tauri .tauri-auth-card {
+  background: transparent !important;
+  border: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  max-width: 400px !important;
+  padding: 24px 12px !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.is-tauri .auth-brand {
+  font-size: 30px !important;
+  font-weight: 800 !important;
+  letter-spacing: 7px !important;
+  /* Optical centering: indent half the tracking so the trailing space
+     after "P" doesn't push the wordmark visually left. */
+  text-indent: 7px !important;
+  text-align: center !important;
+  margin-bottom: 6px !important;
+  color: #ffffff !important;
+}
+.is-tauri .auth-title {
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.4px !important;
+  text-align: center !important;
+  color: rgba(255, 255, 255, 0.72) !important;
+  margin-bottom: 26px !important;
+}
+.is-tauri .auth-input {
+  padding: 12px 14px !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border-radius: 10px !important;
+  font-size: var(--v-t-sm) !important;
+  color: #f0f0f0 !important;
+}
+.is-tauri .auth-input:focus {
+  border-color: rgba(255, 255, 255, 0.45) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+}
+.is-tauri .auth-label {
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  letter-spacing: 1.2px !important;
+  color: rgba(255, 255, 255, 0.62) !important;
+  text-transform: uppercase !important;
+}
+.is-tauri .tauri-auth-card .auth-submit {
+  width: 100% !important;
+  padding: 11px 14px !important;
+  font-size: var(--v-t-md) !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.3px !important;
+  border-radius: 8px !important;
+  margin-top: 8px !important;
+  background: #ffffff !important;
+  color: #000 !important;
+  border: none !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+  transition: opacity 120ms ease !important;
+}
+.is-tauri .tauri-auth-card .auth-submit:hover:not(:disabled) {
+  opacity: 0.92 !important;
+}
+.is-tauri .tauri-auth-card .auth-submit:disabled {
+  opacity: 0.6 !important;
+  cursor: not-allowed !important;
+}
+.is-tauri .tauri-auth-card .auth-switch {
+  font-size: var(--v-t-sm) !important;
+  color: rgba(255, 255, 255, 0.45) !important;
+  text-align: center !important;
+  margin-top: 12px !important;
+}
+.is-tauri .tauri-auth-card .auth-switch-btn {
+  font-size: var(--v-t-sm) !important;
+  color: rgba(255, 255, 255, 0.85) !important;
+  font-weight: 500 !important;
+  text-decoration: underline !important;
+  text-underline-offset: 2px !important;
+  background: none !important;
+  border: none !important;
+  padding: 0 !important;
+  cursor: pointer !important;
+}
+.is-tauri .tauri-auth-card .auth-switch-btn:hover {
+  color: #fff !important;
+}
+
+/* ── Avatar idle wave (easter egg) ────────────────────────────────────
+   Fires when an Avatar gets the idleWave prop and the page has been
+   idle for 6+ seconds. Quick left-right-left tilt hinged at the bottom
+   of the face, ~800ms. Re-arms on the next idle window. */
+@keyframes vorpAvatarWaveKf {
+  0%, 100% { transform: rotate(0deg); }
+  20%      { transform: rotate(-14deg); }
+  40%      { transform: rotate(10deg); }
+  60%      { transform: rotate(-8deg); }
+  80%      { transform: rotate(6deg); }
+}
+.vorp-avatar-wave {
+  animation: vorpAvatarWaveKf 800ms ease-in-out;
+  transform-origin: 50% 100%;
+}
+
+/* ── Avatar sizes ────────────────────────────────────────────────── */
+.is-tauri .avatar-sm { width: 26px !important; height: 26px !important; font-size: 11px !important; font-weight: 600 !important; }
+.is-tauri .avatar-md { width: 36px !important; height: 36px !important; font-size: 14px !important; font-weight: 600 !important; }
+.is-tauri .avatar-lg { width: 48px !important; height: 48px !important; font-size: 18px !important; font-weight: 600 !important; }
+.is-tauri .avatar-xl { width: 64px !important; height: 64px !important; font-size: 22px !important; font-weight: 600 !important; }
+.is-tauri .avatar {
+  background: rgba(255,255,255,0.06) !important;
+  color: var(--v-fg-1) !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 50% !important;
+  flex-shrink: 0 !important;
+  overflow: hidden !important;
+  position: relative;
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.04) inset;
+}
+.is-tauri .avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* Identicon variant — flat backdrop so the SVG pattern reads cleanly,
+   no inner ring (the jdenticon shapes are the visual). */
+.is-tauri .avatar-identicon {
+  background: rgba(255,255,255,0.04) !important;
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.05) inset !important;
+}
+.is-tauri .avatar-identicon svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* ── Hide legacy web layout pieces ────────────────────────────────── */
+.is-tauri .sidebar,
+.is-tauri .topbar,
+.is-tauri .mobile-hamburger,
+.is-tauri .mobile-menu-backdrop {
+  display: none !important;
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+   New VORP component classes (used by App.tsx redesign)
+   ───────────────────────────────────────────────────────────────────── */
+
+/* Window — solid pure black, matte. No top sheen / radial highlight. */
+.is-tauri .vorp-window {
+  display: flex !important;
+  background: #1a1a1a !important;
+  position: relative;
+  box-sizing: border-box;
+}
+
+.is-tauri .vorp-sidebar {
+  display: flex;
+  flex-direction: column;
+  background: #1a1a1a;
+  border-right: 1px solid var(--v-line);
+  width: 248px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
+}
+/* Inner edge highlight on sidebar — hairline */
+.is-tauri .vorp-sidebar::after {
+  content: "";
+  position: absolute;
+  top: 0; right: 0; bottom: 0;
+  width: 1px;
+  background: linear-gradient(180deg,
+    rgba(255,255,255,0) 0%,
+    rgba(255,255,255,0.06) 20%,
+    rgba(255,255,255,0.06) 80%,
+    rgba(255,255,255,0) 100%);
+  pointer-events: none;
+}
+
+.is-tauri .vorp-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: #1a1a1a;
+  z-index: 1;
+}
+
+/* ── Sidebar header ───────────────────────────────────────────────── */
+.is-tauri .vorp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  /* The titlebar drag strip now starts at left:248px (see .tauri-titlebar
+     in styles.css) — it covers only the main area, NOT this sidebar
+     column, so the header no longer needs a 38px top inset to keep the
+     icons out from under the drag region (that was the old full-width
+     workaround). A small top inset just clears the window's rounded
+     corner and lines the icon row up with the window controls at the top
+     of the main area, instead of floating it down with a dead gap above. */
+  padding: 8px 8px 14px 8px;
+  -webkit-app-region: no-drag;
+  position: relative;
+  z-index: 10000;
+  gap: 4px;
+}
+.is-tauri .vorp-logo,
+.is-tauri .vorp-logo-btn {
+  margin: 0;
+  background: transparent;
+  border: 0;
+  padding: 4px 6px;
+  border-radius: var(--v-r2);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--v-fg);
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 1.6px;
+  -webkit-app-region: no-drag;
+  transition: background 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  min-width: 0;
+  flex-shrink: 1;
+}
+.is-tauri .vorp-logo-btn:hover { background: rgba(255,255,255,0.06); }
+.is-tauri .vorp-logo-btn:active { background: rgba(255,255,255,0.10); }
+.is-tauri .vorp-logo-img {
+  height: 22px;
+  width: auto;
+  display: block;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+.is-tauri .vorp-logo-wordmark {
+  display: inline-block;
+  font-family: "Archivo Black", "Archivo", system-ui, sans-serif;
+  font-size: 17px;
+  font-weight: 900;
+  letter-spacing: 4px;
+  color: var(--v-fg);
+  line-height: 1;
+  flex-shrink: 0;
+  pointer-events: none;
+  user-select: none;
+}
+.is-tauri .vorp-logo-version {
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--v-fg-3);
+  margin-left: 4px;
+  vertical-align: sub;
+  user-select: none;
+}
+.is-tauri .vorp-header-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+/* 36px (was 40): five icons + the logo must fit the 248px sidebar since
+   the AI spark joined the row. */
+.is-tauri .vorp-icon-btn {
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: var(--v-r2);
+  color: var(--v-fg-2);
+  cursor: pointer;
+  transition: color 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  padding: 0;
+  position: relative;
+  z-index: 11000;
+  -webkit-app-region: no-drag;
+}
+/* Force every descendant — and any pseudo-element on the SVG — to
+   ignore pointer events so the click always lands on the button.
+   Belt-and-braces because earlier "svg, svg *, span" wasn't enough
+   on the user's machine. */
+.is-tauri .vorp-icon-btn,
+.is-tauri .vorp-icon-btn * {
+  -webkit-app-region: no-drag !important;
+}
+.is-tauri .vorp-icon-btn * {
+  pointer-events: none !important;
+}
+/* Hover/active feedback via a colour change on the icon, no
+   background box (per user feedback that the ghost rectangle on
+   secondary buttons looked off). */
+.is-tauri .vorp-icon-btn:hover,
+.is-tauri .vorp-icon-btn.is-active {
+  color: var(--v-fg);
+  background: transparent;
+}
+
+/* ── Search field — single unified pill. Icon sits inside the
+   field, not as a sibling, so the bar reads as ONE element. */
+.is-tauri .vorp-search {
+  position: relative;
+  margin: 4px 14px 12px;
+  height: 34px;
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: var(--v-r2);
+  box-sizing: border-box;
+  transition: border-color 160ms cubic-bezier(0.2, 0.7, 0.2, 1), background 160ms;
+}
+.is-tauri .vorp-search:focus-within {
+  background: rgba(255,255,255,0.07);
+  border-color: rgba(255,255,255,0.45);
+  box-shadow: 0 0 0 3px rgba(255,255,255,0.06);
+}
+.is-tauri .vorp-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  color: var(--v-fg-3);
+  pointer-events: none;
+}
+.is-tauri .vorp-search-icon svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+/* Brute-force reset every property browsers/styles.css might leak
+   onto a generic <input>. The only visible thing should be the
+   text. */
+.is-tauri .vorp-search-input,
+.is-tauri input.vorp-search-input,
+.is-tauri input[type="text"].vorp-search-input {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  padding: 0 12px 0 32px !important;
+  margin: 0 !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  color: var(--v-fg) !important;
+  font-size: var(--v-t-md) !important;
+  font-weight: 400 !important;
+  font-family: inherit !important;
+  line-height: 1 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  box-sizing: border-box !important;
+  transition: none !important;
+}
+.is-tauri .vorp-search-input::placeholder {
+  color: var(--v-fg-3) !important;
+  font-weight: 400 !important;
+  opacity: 1 !important;
+}
+/* Clear (x) button — faint, right-aligned inside the search pill. Only
+   rendered when there's text. has-clear bumps the input's right padding
+   so a long query doesn't run under the x. */
+.is-tauri .vorp-search.has-clear .vorp-search-input {
+  padding-right: 30px !important;
+}
+.is-tauri .vorp-search-clear {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.3);
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+.is-tauri .vorp-search-clear:hover {
+  color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* ── Contact list ─────────────────────────────────────────────────── */
+.is-tauri .vorp-contact-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 2px 10px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255,255,255,0.08) transparent;
+}
+.is-tauri .vorp-contact-list::-webkit-scrollbar { width: 6px; }
+.is-tauri .vorp-contact-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 6px; }
+.is-tauri .vorp-contact-list::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.14); }
+
+.is-tauri .vorp-contact {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 11px;
+  margin-bottom: 2px;
+  background: transparent;
+  border: none;
+  border-radius: var(--v-r2);
+  cursor: pointer;
+  color: var(--v-fg-1);
+  text-align: left;
+  position: relative;
+  transition: background 160ms cubic-bezier(0.2, 0.7, 0.2, 1), color 160ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.is-tauri .vorp-contact:hover {
+  background: rgba(255,255,255,0.055);
+}
+.is-tauri .vorp-contact.is-active {
+  background: rgba(255,255,255,0.07);
+  color: var(--v-fg);
+}
+/* Left accent bar removed per design — selected contact reads via
+   the row's lifted background alone. */
+.is-tauri .vorp-contact-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  font-size: var(--v-t-md);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: inherit;
+  letter-spacing: -0.1px;
+}
+/* Avatar + presence-dot wrapper. Anchors the dot to the avatar's
+   bottom-right so it follows the avatar instead of floating in the row. */
+.is-tauri .vorp-contact-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.is-tauri .vorp-presence-dot {
+  position: absolute;
+  bottom: -1px;
+  right: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #22c55e;
+  /* Sit above the avatar with a sidebar-coloured ring so the dot
+     reads as a separate badge regardless of the avatar pattern. */
+  box-shadow: 0 0 0 2px var(--v-bg-sidebar);
+  pointer-events: none;
+}
+
+/* Sidebar group label */
+.is-tauri .vorp-list-divider {
+  height: 1px;
+  background: var(--v-line);
+  margin: 8px 10px;
+}
+
+/* Sidebar footer */
+.is-tauri .vorp-sidebar-footer {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--v-line);
+  background: linear-gradient(180deg, transparent 0%, rgba(0,0,0,0.15) 100%);
+}
+.is-tauri .vorp-receive-btn {
+  width: 100%;
+  padding: 10px 12px;
+  background: rgba(255,255,255,0.035);
+  border: 1px solid var(--v-line-strong);
+  border-radius: var(--v-r2);
+  color: var(--v-fg-1);
+  font-size: var(--v-t-sm);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: center;
+  cursor: pointer;
+  transition: none;
+}
+.is-tauri .vorp-receive-btn:hover {
+  background: rgba(255,255,255,0.06);
+  border-color: rgba(255,255,255,0.14);
+  color: var(--v-fg);
+}
+.is-tauri .vorp-receive-btn svg {
+  opacity: 0.75;
+}
+
+/* ── Main panel: empty state ──────────────────────────────────────── */
+.is-tauri .vorp-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+}
+/* Grouped card so the copy reads as one intentional block, not
+   three floating pieces. Gentle fade-in on first mount. */
+.is-tauri .vorp-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 360px;
+  gap: 12px;
+  animation: vorpEmptyFadeIn 360ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+@keyframes vorpEmptyFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.is-tauri .vorp-empty-arrow {
+  color: rgba(255, 255, 255, 0.35);
+  margin-bottom: 6px;
+  animation: vorpEmptyNudge 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes vorpEmptyNudge {
+  0%, 100% { transform: translateX(0); opacity: 0.35; }
+  50%      { transform: translateX(-4px); opacity: 0.7; }
+}
+/* Send-completion: ring dots blink twice then fade out. */
+@keyframes vorpRingBlinkOut {
+  0%   { opacity: 1; }
+  15%  { opacity: 0.3; }
+  30%  { opacity: 1; }
+  45%  { opacity: 0.3; }
+  60%  { opacity: 1; }
+  100% { opacity: 0; }
+}
+.is-tauri .vorp-ring-finishing circle {
+  animation: vorpRingBlinkOut 1.2s ease-in forwards;
+}
+.is-tauri .vorp-empty-title {
+  font-size: 22px;
+  font-weight: 650;
+  color: var(--v-fg);
+  letter-spacing: -0.3px;
+  line-height: 1.2;
+}
+.is-tauri .vorp-empty-sub {
+  font-size: 13px;
+  color: var(--v-fg-3);
+  max-width: 300px;
+  line-height: 1.55;
+  font-weight: 400;
+}
+/* legacy — kept in case other empty layouts still reference it */
+.is-tauri .vorp-empty-icon {
+  width: 72px;
+  height: 72px;
+  border-radius: var(--v-r2);
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--v-fg-2);
+  margin-bottom: 4px;
+}
+.is-tauri .vorp-empty-icon svg {
+  width: 30px;
+  height: 30px;
+}
+
+/* ── Main panel: secondary view header strip ──────────────────────── */
+.is-tauri .vorp-subview-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  -webkit-app-region: no-drag;
+  position: relative;
+  z-index: 10000; /* above the fixed titlebar drag region */
+}
+.is-tauri .vorp-back-btn {
+  background: transparent;
+  border: none;
+  color: var(--v-fg-2);
+  cursor: pointer;
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--v-r1);
+  padding: 0;
+  transition: none;
+  -webkit-app-region: no-drag;
+}
+.is-tauri .vorp-back-btn:hover {
+  background: var(--v-hover-2);
+  color: var(--v-fg);
+}
+.is-tauri .vorp-subview-title {
+  font-size: var(--v-t-md);
+  font-weight: 600;
+  color: var(--v-fg);
+  text-transform: capitalize;
+}
+
+/* ── Profile card (settings/activity) ─────────────────────────────── */
+.is-tauri .vorp-profile-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 18px 16px;
+}
+.is-tauri .vorp-profile-name {
+  font-weight: 600;
+  font-size: var(--v-t-lg);
+  color: var(--v-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.is-tauri .vorp-profile-email {
+  font-size: var(--v-t-sm);
+  color: var(--v-fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+/* Editable pfp overlay */
+.is-tauri .pfp-editable:hover .pfp-editable-overlay {
+  opacity: 1 !important;
+}
+
+/* ── Settings sections — strip the heavy box look ─────────────────── */
+.is-tauri .settings-section {
+  background: transparent !important;
+  border: none !important;
+  padding: var(--v-s4) 0 !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  /* Divider lines removed per design — sections separate by spacing alone. */
+  border-bottom: none !important;
+}
+.is-tauri .settings-section-title {
+  font-size: 10.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 1.2px !important;
+  text-transform: uppercase !important;
+  color: var(--v-fg-3) !important;
+  margin-bottom: 10px !important;
+}
+.is-tauri .settings-section-desc {
+  font-size: 11.5px !important;
+  color: var(--v-fg-3) !important;
+  margin-bottom: 12px !important;
+}
+.is-tauri .settings-section input[type="password"],
+.is-tauri .settings-section input[type="text"],
+.is-tauri .settings-section input[type="email"],
+.is-tauri .flat-col input[type="password"],
+.is-tauri .flat-col input[type="text"],
+.is-tauri .flat-col input[type="email"] {
+  /* Soft filled field, not a hard underline. The 1px bottom border read as
+     a "line" through the settings; a faint fill keeps it flat (no hard box
+     border either) while still reading as an input. */
+  background: rgba(255, 255, 255, 0.04) !important;
+  border: none !important;
+  border-bottom: none !important;
+  border-radius: 8px !important;
+  padding: 10px 12px !important;
+  font-size: var(--v-t-md) !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  box-shadow: none !important;
+}
+.is-tauri .settings-section input:focus,
+.is-tauri .flat-col input:focus {
+  background: rgba(255, 255, 255, 0.07) !important;
+  box-shadow: none !important;
+}
+.is-tauri .settings-section .btn,
+.is-tauri .flat-col .btn {
+  background: transparent !important;
+  border: none !important;
+  padding: 9px 14px !important;
+  font-size: var(--v-t-sm) !important;
+  font-weight: 500 !important;
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+  border-radius: var(--v-r1) !important;
+  color: var(--v-fg) !important;
+  box-shadow: none !important;
+  transition: none !important;
+}
+.is-tauri .settings-section .btn:hover,
+.is-tauri .flat-col .btn:hover {
+  background: var(--v-hover-2) !important;
+}
+.is-tauri .settings-section .btn-primary,
+.is-tauri .flat-col .btn-primary {
+  background: var(--v-hover-2) !important;
+}
+.is-tauri .settings-section .btn-primary:hover,
+.is-tauri .flat-col .btn-primary:hover {
+  background: var(--v-active) !important;
+}
+.is-tauri .flat-row,
+.is-tauri .flat-list-item,
+.is-tauri .settings-toggle {
+  background: transparent !important;
+  border: none !important;
+  /* Divider lines removed app-wide — rows separate by spacing + hover. */
+  border-bottom: none !important;
+  border-radius: 0 !important;
+  padding: 12px 4px !important;
+  box-shadow: none !important;
+}
+/* Drop trailing border to avoid doubling with section bottom-border */
+.is-tauri .flat-row:last-child,
+.is-tauri .flat-list-item:last-child,
+.is-tauri .settings-toggle:last-child,
+.is-tauri .settings-section .flat-row:last-child,
+.is-tauri .settings-section .flat-list-item:last-child,
+.is-tauri .settings-section .settings-toggle:last-child {
+  border-bottom: none !important;
+}
+.is-tauri .flat-row:hover,
+.is-tauri .flat-list-item:hover,
+.is-tauri .settings-toggle:hover,
+.is-tauri .friend-row:hover,
+.is-tauri .connection-row:hover,
+.is-tauri .contact-row:hover,
+.is-tauri .inbox-item:hover {
+  background: transparent !important;
+}
+/* settings-nav-row carries a `margin: 0 -8px` from styles.css that made
+   sense when sections had 20px padding (it let the hover bg bleed into
+   the padding). In the Tauri shell sections have ZERO horizontal padding,
+   so that negative margin just yanks nav rows 8px left of the section
+   titles and every other row type — the misalignment. Neutralize it and
+   pin left padding to 4px so titles, descs, nav rows, and plain rows all
+   share one left edge. */
+.is-tauri .settings-nav-row {
+  margin: 0 !important;
+  padding: 12px 4px !important;
+}
+/* No divider lines between settings rows — spacing separates them. */
+.is-tauri .settings-section .flat-row,
+.is-tauri .settings-section .flat-list-item,
+.is-tauri .settings-section .settings-toggle,
+.is-tauri .settings-section .settings-nav-row {
+  border-bottom: none !important;
+}
+/* Kill the visible background+border on friend rows in tauri */
+.is-tauri .friend-row,
+.is-tauri .connection-row,
+.is-tauri .contact-row,
+.is-tauri .inbox-item {
+  background: transparent !important;
+  border: none !important;
+  border-bottom: none !important;
+  border-radius: 0 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.is-tauri .flat-list { gap: 0 !important; }
+.is-tauri .settings-back-btn {
+  background: transparent !important;
+  border: none !important;
+  padding: 6px 10px !important;
+  font-size: var(--v-t-sm) !important;
+  color: var(--v-fg-2) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  border-radius: var(--v-r1) !important;
+}
+.is-tauri .settings-back-btn:hover {
+  background: var(--v-hover-2) !important;
+}
+
+/* ── Short windows (≈440 px tall, small laptops / scaled displays) ──
+   Scroll instead of clipping. `safe center` keeps vertically-centred
+   blocks reachable when they're taller than the window. */
+@media (max-height: 560px) {
+  .is-tauri .vorp-main { overflow-y: auto; overflow-x: hidden; }
+  .is-tauri .vorp-empty { align-items: safe center; padding: 16px 20px; }
+  .is-tauri .vorp-sidebar { min-height: 0; overflow-y: auto; overflow-x: hidden; }
+  .main { min-height: 0; }
+  .flat-view { padding-top: 16px; padding-bottom: 20px; }
+  .tauri-auth-screen { overflow-y: auto; align-items: safe center; }
+  .tsp-dialog { max-height: calc(100vh - 48px); overflow-y: auto; }
+  .tsp-toast, .tsp-card { max-height: calc(100vh - 56px); overflow-y: auto; }
+}

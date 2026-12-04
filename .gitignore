@@ -1,0 +1,35 @@
+node_modules/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/target/
+
+# Expo
+apps/mobile/.expo/
+apps/mobile/android/
+apps/mobile/ios/
+
+# Build artifacts (may contain bundled secrets from env vars)
+.netlify-build/
+
+# Local build logs / runtime state
+.build-*.log
+.cargo-build-*.log
+.claude/scheduled_tasks.lock
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+users.csv
+waitlist.csv
+build-v*.log
+
+# Updater signing keys — never commit
+.tauri-signing-key*
+!.tauri-signing-key.pub

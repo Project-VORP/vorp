@@ -1,0 +1,521 @@
+//! Folder packing — collapse a whole directory tree into ONE archive so a
+//! folder send is a single transfer instead of one P2P handshake per file.
+//!
+//! Why this exists: the old folder send looped `sendFileToFriend` once per
+//! file. Each call did a full WebRTC negotiation (flow-request, 4 data
+//! channels, ICE, teardown) — fine for 200 photos, catastrophic for a
+//! source tree with 32k tiny files (the negotiation dwarfs the ~1 KB of
+//! payload, turning a 32 MB folder into hours). Packing makes the folder a
+//! single ~32 MB transfer that reuses the entire existing single-file
+//! pipeline (P2P engine, queue fallback, progress, the avatar ring).
+//!
+//! Format (custom, dependency-free, streamable — no `tar`/`zip` crate to
+//! avoid the native-linking traps that have bitten this toolchain):
+//!
+//!   magic  : 8 bytes  "VORPPK01"
+//!   then repeated entries until EOF:
+//!     relLen : u16 LE        length of the relative path in bytes
+//!     rel    : relLen bytes  UTF-8, '/'-separated, NO folder-name prefix
+//!     fLen   : u64 LE        file content length
+//!     data   : fLen bytes    file content
+//!
+//! Packing and unpacking both stream in 256 KB chunks, so peak memory is one
+//! buffer regardless of folder size. Every path from the wire is treated as
+//! untrusted and validated against traversal before a byte is written.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 8] = b"VORPPK01";
+const COPY_BUF: usize = 256 * 1024;
+
+#[derive(serde::Serialize)]
+pub struct PackResult {
+    #[serde(rename = "archivePath")]
+    pub archive_path: String,
+    #[serde(rename = "folderName")]
+    pub folder_name: String,
+    #[serde(rename = "fileCount")]
+    pub file_count: u64,
+    #[serde(rename = "totalBytes")]
+    pub total_bytes: u64,
+    #[serde(rename = "archiveBytes")]
+    pub archive_bytes: u64,
+    /// Files/folders that couldn't be read (locked, permission denied) and
+    /// were left out or truncated, as "<relative path> (<reason>)". Empty
+    /// on a clean pack. The rest of the folder is still sent.
+    pub skipped: Vec<String>,
+}
+
+/// What `pack_to` produced.
+struct PackStats {
+    file_count: u64,
+    total_bytes: u64,
+    skipped: Vec<String>,
+}
+
+/// Short, human reason for a file we couldn't read.
+fn skip_reason(e: &io::Error) -> &'static str {
+    // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) on Windows.
+    if cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33)) {
+        return "locked by another app";
+    }
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => "permission denied",
+        io::ErrorKind::NotFound => "deleted while packing",
+        _ => "unreadable",
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct UnpackResult {
+    #[serde(rename = "destDir")]
+    pub dest_dir: String,
+    #[serde(rename = "fileCount")]
+    pub file_count: u64,
+}
+
+/// A relative path is safe to materialize only if every segment is a plain
+/// name — no absolute root, no drive letter, no `..`/`.`/empty, no
+/// backslash (we normalize to '/'). Rejects classic zip-slip payloads.
+fn safe_rel(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return false;
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == ".." || seg == "." || seg.contains(':') {
+            return false;
+        }
+        // Windows: a segment that sanitizes to something else is either a
+        // device name (CON, NUL, COM1 -- File::create would open the device),
+        // has reserved chars, or a trailing dot/space that Windows silently
+        // strips (so "a." would overwrite "a").
+        if crate::sanitize_segment(seg) != seg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reduce a wire-supplied folder name to a single safe directory name.
+/// The sender controls this string, so strip any path structure and take
+/// the last real segment; never let it climb out of the save dir.
+fn sanitize_folder(name: &str) -> String {
+    let cleaned = name.replace('\\', "/");
+    let leaf = cleaned
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(':'))
+        .last()
+        .unwrap_or("folder");
+    if leaf.is_empty() { "folder".to_string() } else { crate::sanitize_segment(leaf) }
+}
+
+/// Make a filesystem-safe stem for the temp archive file name.
+fn sanitize_stem(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() { "folder".to_string() } else { s }
+}
+
+/// Core packer: walk `src` and write the archive to `archive_path`.
+/// Streams each file; the entry header's declared length is honored exactly
+/// (pad/truncate on a mid-pack size race or read error) so the archive
+/// structure can never desync from its lengths. Files that can't be opened
+/// (locked by another app, permission denied) are skipped and reported
+/// instead of failing the whole pack; unreadable directories are reported
+/// too. Only archive WRITE errors (disk full) abort.
+fn pack_to(src: &Path, archive_path: &Path) -> Result<PackStats, String> {
+    let out = File::create(archive_path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(out);
+    w.write_all(MAGIC).map_err(|e| e.to_string())?;
+
+    let mut file_count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut buf = vec![0u8; COPY_BUF];
+    let zeros = [0u8; 8192];
+
+    let rel_display = |p: &Path| -> String {
+        p.strip_prefix(src)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| p.to_string_lossy().to_string())
+    };
+
+    // Deterministic packing order is LOAD-BEARING for delta sync. Re-packing the
+    // same folder must produce a byte-identical archive layout (aside from files
+    // whose contents actually changed) so the receiver's content-addressed chunks
+    // still line up on a re-send — otherwise a shift in walkdir's OS-readdir order
+    // moves every subsequent byte and dedup silently collapses to 0%. Sorting
+    // siblings by name gives a stable depth-first traversal across runs and
+    // machines. (Adding/removing a file still only shifts bytes after it, which
+    // FastCDC re-syncs past — but only if the surrounding order is stable.)
+    for entry in walkdir::WalkDir::new(src)
+        .sort_by(|a, b| a.file_name().cmp(b.file_name()))
+        .into_iter()
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                // An unreadable directory (or entry): report it rather than
+                // silently sending a folder with a hole in it.
+                let what = e.path().map(|p| rel_display(p)).unwrap_or_default();
+                let what = if what.is_empty() { ".".to_string() } else { what };
+                let reason = e.io_error().map(skip_reason).unwrap_or("unreadable");
+                skipped.push(format!("{} ({})", what, reason));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let rel = match path.strip_prefix(src) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !safe_rel(&rel_str) {
+            skipped.push(format!("{} (name not allowed on Windows)", rel_str));
+            continue;
+        }
+        let rel_bytes = rel_str.as_bytes();
+        if rel_bytes.len() > u16::MAX as usize {
+            skipped.push(format!("{} (path too long)", rel_str));
+            continue;
+        }
+        // Open BEFORE writing the header: a locked file is skipped cleanly
+        // without leaving a dangling entry in the archive.
+        let mut f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                skipped.push(format!("{} ({})", rel_str, skip_reason(&e)));
+                continue;
+            }
+        };
+        let len = match f.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                skipped.push(format!("{} ({})", rel_str, skip_reason(&e)));
+                continue;
+            }
+        };
+
+        w.write_all(&(rel_bytes.len() as u16).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(rel_bytes).map_err(|e| e.to_string())?;
+        w.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
+
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = match f.read(&mut buf[..want]) {
+                Ok(n) => n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Mid-file read failure (e.g. a byte-range lock): pad
+                    // below and tell the user this file arrived incomplete.
+                    skipped.push(format!("{} (incomplete: {})", rel_str, skip_reason(&e)));
+                    break;
+                }
+            };
+            if n == 0 {
+                break; // file shrank since metadata; pad below
+            }
+            w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+        // Honor the declared length exactly even if the file shrank or a
+        // read failed mid-way, so the reader's framing stays aligned.
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            w.write_all(&zeros[..chunk]).map_err(|e| e.to_string())?;
+            remaining -= chunk as u64;
+        }
+
+        file_count += 1;
+        total_bytes += len;
+    }
+
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(PackStats { file_count, total_bytes, skipped })
+}
+
+/// Core unpacker: read `archive_path` and materialize every entry under
+/// `dest_root` (which must already exist). Returns the file count.
+fn unpack_to(archive_path: &Path, dest_root: &Path) -> Result<u64, String> {
+    let f = File::open(archive_path).map_err(|e| e.to_string())?;
+    let mut r = BufReader::new(f);
+
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(|e| format!("read magic: {}", e))?;
+    if &magic != MAGIC {
+        return Err("not a VORP folder archive (bad magic)".to_string());
+    }
+
+    let mut file_count: u64 = 0;
+    let mut buf = vec![0u8; COPY_BUF];
+
+    loop {
+        let mut len_b = [0u8; 2];
+        match r.read_exact(&mut len_b) {
+            Ok(()) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break, // clean end
+            Err(e) => return Err(e.to_string()),
+        }
+        let plen = u16::from_le_bytes(len_b) as usize;
+        let mut p_bytes = vec![0u8; plen];
+        r.read_exact(&mut p_bytes).map_err(|e| e.to_string())?;
+        let rel = String::from_utf8(p_bytes).map_err(|_| "bad path encoding in archive".to_string())?;
+        if !safe_rel(&rel) {
+            return Err(format!("unsafe path in archive: {}", rel));
+        }
+
+        let mut flen_b = [0u8; 8];
+        r.read_exact(&mut flen_b).map_err(|e| e.to_string())?;
+        let mut remaining = u64::from_le_bytes(flen_b);
+
+        let dest = dest_root.join(Path::new(&rel));
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let out = File::create(&dest).map_err(|e| e.to_string())?;
+        let mut bw = BufWriter::new(out);
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = r.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("archive truncated mid-file".to_string());
+            }
+            bw.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+        bw.flush().map_err(|e| e.to_string())?;
+        drop(bw);
+        // Each extracted file came from someone else: tag it like a download.
+        crate::util::mark_downloaded(&dest);
+        file_count += 1;
+    }
+
+    Ok(file_count)
+}
+
+/// Pack a folder into a temp `.vorpfolder` archive. The caller sends that
+/// archive as a single file and deletes it afterwards.
+// `async` attribute = run off the UI thread (sync commands block the window
+// for the whole pack, which is minutes for a big folder).
+#[tauri::command(async)]
+pub fn pack_folder(folder_path: String) -> Result<PackResult, String> {
+    let src = Path::new(&folder_path);
+    if !src.is_dir() {
+        return Err(format!("Not a directory: {}", folder_path));
+    }
+    let folder_name = src
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "folder".to_string());
+
+    // Unique temp path; Date/rand are unavailable here, so disambiguate by
+    // probing for a free name.
+    let stem = sanitize_stem(&folder_name);
+    let mut archive_path: PathBuf = std::env::temp_dir();
+    archive_path.push(format!("vorp-pack-{}.vorpfolder", stem));
+    let mut i = 1u32;
+    while archive_path.exists() {
+        archive_path = std::env::temp_dir();
+        archive_path.push(format!("vorp-pack-{}-{}.vorpfolder", stem, i));
+        i += 1;
+    }
+
+    // A failed pack (unreadable/locked file, disk full) used to leave a
+    // partial, possibly multi-GB archive in %TEMP% forever.
+    let stats = match pack_to(src, &archive_path) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = crate::util::remove_file_retry(&archive_path);
+            return Err(e);
+        }
+    };
+    let archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(PackResult {
+        archive_path: archive_path.to_string_lossy().to_string(),
+        folder_name,
+        file_count: stats.file_count,
+        total_bytes: stats.total_bytes,
+        archive_bytes,
+        skipped: stats.skipped,
+    })
+}
+
+/// Unpack a received `.vorpfolder` archive into ~/VORP/<folderName>/ (with a
+/// " (2)" suffix if that folder already exists), then return the dest dir.
+/// The caller deletes the archive file afterwards.
+#[tauri::command(async)]
+pub fn unpack_folder(archive_path: String, folder_name: String) -> Result<UnpackResult, String> {
+    let dir = crate::vorp_save_dir()?;
+    let safe = sanitize_folder(&folder_name);
+    let mut dest_root = dir.join(&safe);
+    let mut i = 2u32;
+    while dest_root.exists() {
+        dest_root = dir.join(format!("{} ({})", safe, i));
+        i += 1;
+    }
+    fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+
+    let file_count = unpack_to(Path::new(&archive_path), &dest_root)?;
+    Ok(UnpackResult {
+        dest_dir: dest_root.to_string_lossy().to_string(),
+        file_count,
+    })
+}
+
+/// Cheap dir/file probe so the drag-drop handler can route a dropped path
+/// (file → send as-is, directory → pack first) without reading any bytes.
+#[tauri::command]
+pub fn path_is_dir(path: String) -> bool {
+    Path::new(&path).is_dir()
+}
+
+/// Delete a `.vorpfolder` archive (the transport wrapper) once it's been
+/// sent or unpacked. Gated to the archive extension so a bug can't turn this
+/// into an arbitrary-file delete.
+#[tauri::command]
+pub fn remove_temp_archive(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    let is_archive = p
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("vorpfolder"))
+        .unwrap_or(false);
+    if !is_archive {
+        return Err("refusing to delete non-archive path".to_string());
+    }
+    if p.is_file() {
+        // Antivirus often still has the fresh archive open; retry.
+        crate::util::remove_file_retry(p).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        // Tests run single-threaded enough that pid+tag is unique; probe anyway.
+        let mut n = 0u32;
+        loop {
+            let cand = p.join(format!("vorp-test-{}-{}-{}", tag, std::process::id(), n));
+            if !cand.exists() {
+                p = cand;
+                break;
+            }
+            n += 1;
+        }
+        p
+    }
+
+    #[test]
+    fn roundtrip_preserves_tree_and_bytes() {
+        let src = unique_tmp("src");
+        fs::create_dir_all(src.join("sub/deep")).unwrap();
+        fs::write(src.join("a.txt"), b"hello").unwrap();
+        fs::write(src.join("sub/b.bin"), vec![7u8; 100_000]).unwrap();
+        fs::write(src.join("sub/deep/c.txt"), b"").unwrap(); // zero-byte file
+        fs::write(src.join("sub/deep/d.dat"), b"\x00\x01\x02\xff").unwrap();
+
+        let archive = unique_tmp("arc").with_extension("vorpfolder");
+        let stats = pack_to(&src, &archive).unwrap();
+        assert_eq!(stats.file_count, 4);
+        assert_eq!(stats.total_bytes, 5 + 100_000 + 0 + 4);
+        assert!(stats.skipped.is_empty(), "{:?}", stats.skipped);
+
+        let dest = unique_tmp("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let unpacked = unpack_to(&archive, &dest).unwrap();
+        assert_eq!(unpacked, 4);
+
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(dest.join("sub/b.bin")).unwrap(), vec![7u8; 100_000]);
+        assert_eq!(fs::read(dest.join("sub/deep/c.txt")).unwrap(), Vec::<u8>::new());
+        assert_eq!(fs::read(dest.join("sub/deep/d.dat")).unwrap(), b"\x00\x01\x02\xff");
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_is_skipped_and_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let src = unique_tmp("locksrc");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok.txt"), b"fine").unwrap();
+        fs::write(src.join("locked.txt"), b"secret").unwrap();
+        // share_mode(0): nobody else may open it while this handle lives.
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(src.join("locked.txt"))
+            .unwrap();
+        let archive = unique_tmp("lockarc").with_extension("vorpfolder");
+        let stats = pack_to(&src, &archive).unwrap();
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.skipped.len(), 1, "{:?}", stats.skipped);
+        assert!(stats.skipped[0].starts_with("locked.txt"), "{:?}", stats.skipped);
+
+        let dest = unique_tmp("lockdest");
+        fs::create_dir_all(&dest).unwrap();
+        assert_eq!(unpack_to(&archive, &dest).unwrap(), 1);
+        assert_eq!(fs::read(dest.join("ok.txt")).unwrap(), b"fine");
+        drop(_lock);
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rejects_traversal_paths() {
+        assert!(!safe_rel("../escape"));
+        assert!(!safe_rel("/abs"));
+        assert!(!safe_rel("a/../b"));
+        assert!(!safe_rel("a\\b"));
+        assert!(!safe_rel("C:/x"));
+        assert!(!safe_rel(""));
+        assert!(!safe_rel("CON"));
+        assert!(!safe_rel("sub/nul.txt"));
+        assert!(!safe_rel("COM1/x"));
+        assert!(!safe_rel("trailing."));
+        assert!(!safe_rel("q?.txt"));
+        assert!(safe_rel("console.txt"));
+        assert!(safe_rel("a/b/c.txt"));
+        assert!(safe_rel("file.txt"));
+    }
+
+    #[test]
+    fn sanitize_folder_strips_structure() {
+        assert_eq!(sanitize_folder("../../etc"), "etc");
+        assert_eq!(sanitize_folder("a/b/c"), "c");
+        assert_eq!(sanitize_folder("C:/Windows"), "Windows");
+        assert_eq!(sanitize_folder(""), "folder");
+        assert_eq!(sanitize_folder("photos"), "photos");
+        assert_eq!(sanitize_folder("CON"), "_CON");
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let bad = unique_tmp("bad").with_extension("bin");
+        fs::write(&bad, b"NOTVORP!").unwrap();
+        let dest = unique_tmp("baddest");
+        fs::create_dir_all(&dest).unwrap();
+        assert!(unpack_to(&bad, &dest).is_err());
+        let _ = fs::remove_file(&bad);
+        let _ = fs::remove_dir_all(&dest);
+    }
+}

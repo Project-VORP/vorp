@@ -1,0 +1,36 @@
+{
+  "name": "vorp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "P2P encrypted file transfer to your friends",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev:signaling": "pnpm --filter @vorp/signaling dev",
+    "dev:desktop": "pnpm --filter @vorp/desktop dev",
+    "build:core": "pnpm --filter @vorp/core build",
+    "build:signaling": "pnpm --filter @vorp/signaling build",
+    "build:desktop": "pnpm --filter @vorp/desktop build"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@xmldom/xmldom@<0.8.15": "^0.8.15",
+      "dompurify@<3.4.17": "^3.4.17",
+      "proxy-addr@<2.0.8": "^2.0.8",
+      "path-to-regexp@<0.1.13": "~0.1.13",
+      "body-parser@>=1.0.0 <1.20.9": "^1.20.9",
+      "fast-xml-parser@>=5.0.0 <5.7.0": "^5.7.0",
+      "fast-xml-builder@<1.1.7": "^1.1.7",
+      "protobufjs@>=7.0.0 <7.6.1": "^7.6.1",
+      "brace-expansion@>=2.0.0 <2.1.6": "^2.1.6"
+    }
+  }
+}

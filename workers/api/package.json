@@ -1,0 +1,19 @@
+{
+  "name": "@vorp/api-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "smoke": "esbuild src/index.ts --bundle --format=esm --platform=node --alias:express=./src/express-shim.ts --outfile=dist/_smoke.js"
+  },
+  "dependencies": {
+    "hono": "^4.13.14",
+    "@xmldom/xmldom": "^0.8.15"
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0",
+    "esbuild": "^0.24.0"
+  }
+}

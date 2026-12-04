@@ -1,0 +1,25 @@
+name = "vorp-signal"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+
+[[durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "SignalingServer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingServer"]
+
+# Lets the signaling worker ask the API for a signed-in user's real friend
+# and block lists (GET /api/friends/ids) instead of trusting the client.
+[[services]]
+binding = "API"
+service = "vorp-api"
+
+# Sharding: users are spread over SIGNAL_SHARDS Durable Objects by
+# fnv1a(userId) % N. Unset/1 = the single "global" object (today's
+# behaviour). Only raise it once most desktop clients connect with
+# ?uid=<userId>; older clients still work through a Worker-side bridge.
+# [vars]
+# SIGNAL_SHARDS = "4"
