@@ -1,6 +1,6 @@
 [package]
 name = "vorp-desktop"
-version = "0.9.22"
+version = "1.0.0"
 description = "VORP - Secure P2P File Transfer"
 authors = ["VORP"]
 edition = "2021"

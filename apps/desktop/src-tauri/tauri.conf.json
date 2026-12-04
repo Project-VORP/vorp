@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicedoc/open/master/schemas/tauri-conf.json",
   "productName": "VORP",
-  "version": "0.9.22",
+  "version": "1.0.0",
   "identifier": "com.vorp.app",
   "build": {
     "frontendDist": "../dist",
