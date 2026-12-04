@@ -564,26 +564,30 @@ fn ensure_start_menu_shortcut() {
         .spawn();
 }
 
-/// Extensions `open_path` will never launch: opening one runs code. For
-/// these we reveal the file in its folder instead and let the person decide.
-const BLOCKED_OPEN_EXTS: &[&str] = &[
-    // Windows
-    "exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "bat", "cmd", "com", "scr",
-    "pif", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url",
-    "reg", "jar", "cpl", "msc", "appref-ms", "settingcontent-ms", "application", "gadget",
-    "inf", "scf", "library-ms", "search-ms", "diagcab", "xll", "chm",
-    // macOS / Linux
-    "app", "command", "tool", "sh", "pkg", "mpkg", "terminal", "workflow", "desktop",
-    "appimage", "run",
+/// The only file types `open_path` launches with their default app: plain
+/// media and documents. This is an ALLOWLIST — a blocklist of "dangerous"
+/// extensions kept missing ones (.py, .iso/.vhd, .rdp, .msp, .wsc, .jnlp,
+/// .appinstaller, .website, .mht, .theme, .searchConnector-ms, ...). Anything
+/// else, archives included, is revealed in its folder and the person decides.
+const SAFE_OPEN_EXTS: &[&str] = &[
+    // Images (no svg: it renders in a browser and can carry script)
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif",
+    // Video
+    "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpg", "mpeg", "3gp",
+    // Audio
+    "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aif", "aiff",
+    // Documents (macro-free Office / OpenDocument formats only)
+    "pdf", "txt", "md", "csv", "json", "log",
+    "docx", "xlsx", "pptx", "odt", "ods", "odp",
 ];
 
-/// True if launching `p` with its default handler would run code.
-fn is_executable_like(p: &std::path::Path) -> bool {
+/// True if `p` is a plainly safe type to open directly with its default app.
+fn is_safe_to_open(p: &std::path::Path) -> bool {
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // Windows ignores trailing dots/spaces ("evil.exe. " runs evil.exe).
     let name = name.trim_end_matches(|c| c == '.' || c == ' ').to_ascii_lowercase();
     match name.rsplit_once('.') {
-        Some((_, ext)) => BLOCKED_OPEN_EXTS.contains(&ext),
+        Some((_, ext)) => SAFE_OPEN_EXTS.contains(&ext),
         None => false,
     }
 }
@@ -664,9 +668,9 @@ fn reveal_in_folder(p: &std::path::Path) -> Result<(), String> {
 }
 
 /// Open a file with its default app (workspace files). Only files in the
-/// receive folder or ones the person picked/dropped this session; anything
-/// that would execute code is revealed in its folder instead of launched.
-/// Returns "opened" or "revealed".
+/// receive folder or ones the person picked/dropped this session; any file
+/// not on the safe-to-open allowlist is revealed in its folder instead of
+/// launched. Folders open as before. Returns "opened" or "revealed".
 #[tauri::command(async)]
 fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     let p = std::path::Path::new(&path);
@@ -674,7 +678,7 @@ fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     if !open_allowed(&app, p) {
         return Err("VORP can only open files in your VORP folder or files you picked".into());
     }
-    if p.is_file() && is_executable_like(p) {
+    if p.is_file() && !is_safe_to_open(p) {
         reveal_in_folder(p)?;
         return Ok("revealed".into());
     }
@@ -899,15 +903,20 @@ pub fn unique_dest_in_vorp(file_name: &str) -> Result<std::path::PathBuf, String
 }
 
 /// Windows device names that can't be used as file names, with or without
-/// an extension ("nul.txt" is still the NUL device).
+/// an extension ("nul.txt" is still the NUL device). Windows also treats the
+/// superscript digits as port numbers ("COM¹", "LPT³") and reserves the
+/// console handles CONIN$ / CONOUT$.
 pub(crate) fn is_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
-    let b = stem.as_bytes();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (b.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && b[3].is_ascii_digit()
-            && b[3] != b'0')
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    let Some(port) = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")) else { return false };
+    let mut chars = port.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+    )
 }
 
 /// Turn one untrusted path segment into a name Windows will create as-is:
@@ -988,6 +997,23 @@ fn free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
 #[cfg(not(target_os = "windows"))]
 fn free_disk_bytes(_dir: &std::path::Path) -> Option<u64> { None }
 
+/// Err with a user-facing message if `needed` bytes (plus a little OS
+/// headroom) won't fit on the volume holding `dir`. Unknown free space
+/// (non-Windows, query failure) passes — same policy recv_open always had.
+pub(crate) fn ensure_free_space(dir: &std::path::Path, needed: u64) -> Result<(), String> {
+    if let Some(free) = free_disk_bytes(dir) {
+        let headroom: u64 = 256 * 1024 * 1024;
+        if needed.saturating_add(headroom) > free {
+            return Err(format!(
+                "Not enough disk space: this file needs {} but only {} is free",
+                human_bytes(needed),
+                human_bytes(free)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn human_bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
@@ -1032,17 +1058,10 @@ fn recv_open(file_name: String, total_size: u64) -> Result<serde_json::Value, St
     // Refuse up front if the file can't fit, instead of failing hours or
     // days into a huge transfer. Keeps a little headroom for the OS.
     if let Some(dir) = dest.parent() {
-        if let Some(free) = free_disk_bytes(dir) {
-            let headroom: u64 = 256 * 1024 * 1024;
-            if total_size.saturating_add(headroom) > free {
-                drop(file);
-                let _ = std::fs::remove_file(&dest);
-                return Err(format!(
-                    "Not enough disk space: this file needs {} but only {} is free",
-                    human_bytes(total_size),
-                    human_bytes(free)
-                ));
-            }
+        if let Err(e) = ensure_free_space(dir, total_size) {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
         }
     }
     // NOTE: we deliberately do NOT pre-allocate with set_len(total_size).
@@ -1859,15 +1878,44 @@ mod tests {
         assert!(p.components().all(|c| matches!(c, std::path::Component::Normal(_))));
     }
 
-    /// open_path must never launch code.
+    /// Superscript port numbers and the console handles are device names
+    /// too, in any case, with or without an extension.
     #[test]
-    fn executable_like_files_are_detected() {
-        use std::path::Path;
-        for bad in ["a.exe", "A.EXE", "x.ps1", "evil.exe.", "evil.exe ", "s.appref-ms", "l.lnk", "j.js", "m.settingcontent-ms"] {
-            assert!(is_executable_like(Path::new(bad)), "{bad}");
+    fn reserved_names_cover_superscripts_and_console_handles() {
+        for bad in [
+            "COM¹", "com²", "Com³.txt", "LPT¹", "lpt².log", "LPT³",
+            "CONIN$", "conin$.txt", "CONOUT$", "ConOut$.dat", "COM9", "lpt1.txt",
+        ] {
+            assert!(is_reserved_device_name(bad), "{bad}");
         }
-        for ok in ["photo.jpg", "report.pdf", "notes.txt", "exe", "archive.zip"] {
-            assert!(!is_executable_like(Path::new(ok)), "{ok}");
+        for ok in ["COM0", "COM10", "COM¹0", "COM⁴", "CONIN", "CONOUT", "CONIN$X", "LPT", "comic.txt"] {
+            assert!(!is_reserved_device_name(ok), "{ok}");
+        }
+        assert_eq!(sanitize_segment("COM¹.txt"), "_COM¹.txt");
+        assert_eq!(sanitize_segment("conout$"), "_conout$");
+    }
+
+    /// open_path must never launch code: only allowlisted plain media and
+    /// documents open directly; everything else (unknown types, archives,
+    /// no extension) is revealed instead.
+    #[test]
+    fn only_allowlisted_files_open_directly() {
+        use std::path::Path;
+        for reveal in [
+            "a.exe", "A.EXE", "x.ps1", "evil.exe.", "evil.exe ", "s.appref-ms", "l.lnk", "j.js",
+            "m.settingcontent-ms", "s.py", "s.pyw", "d.iso", "d.img", "d.vhd", "d.vhdx", "c.rdp",
+            "p.msp", "p.mst", "w.ws", "w.wsc", "w.sct", "x.xbap", "j.jnlp", "a.appinstaller",
+            "w.website", "m.mht", "m.mhtml", "c.cer", "a.accde", "a.mdb", "x.xlam", "t.theme",
+            "t.themepack", "s.searchConnector-ms", "archive.zip", "a.7z", "a.rar", "page.html",
+            "img.svg", "m.docm", "m.xlsm", "photo.jpg.exe", "photo.jpg:evil.exe", "exe", "README",
+        ] {
+            assert!(!is_safe_to_open(Path::new(reveal)), "{reveal}");
+        }
+        for ok in [
+            "photo.jpg", "PHOTO.JPEG", "report.pdf", "notes.txt", "clip.mp4", "song.mp3",
+            "data.csv", "plan.docx", "sheet.xlsx", "deck.pptx", "notes.md", "photo.png.",
+        ] {
+            assert!(is_safe_to_open(Path::new(ok)), "{ok}");
         }
     }
 

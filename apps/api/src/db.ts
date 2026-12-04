@@ -523,8 +523,20 @@ export interface TransferRecord {
 }
 
 export async function recordTransfer(record: TransferRecord) {
+  // Rows with a receiverId also surface in THAT person's history (via
+  // receiverId-index), where the app shows them as "received from <caller>".
+  // A "received" row is the caller's own account of what someone sent them,
+  // so storing the sender as receiverId let any friend plant fake entries
+  // in the other person's history (and double-listed real ones, since the
+  // sender records their own "sent" row). Keep the other party for the
+  // caller's view under `peerId`, off the index.
+  const item: Record<string, unknown> = { ...record };
+  if (record.direction === "received") {
+    if (record.receiverId) item.peerId = record.receiverId;
+    delete item.receiverId;
+  }
   await db.send(
-    new PutCommand({ TableName: TRANSFERS_TABLE, Item: record })
+    new PutCommand({ TableName: TRANSFERS_TABLE, Item: item })
   );
 }
 

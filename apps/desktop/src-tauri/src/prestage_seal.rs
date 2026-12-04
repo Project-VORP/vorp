@@ -164,6 +164,11 @@ pub fn p2p_unseal_assemble(
     let (key, prefix) = decode_key_and_prefix(&key_b64, &nonce_prefix_b64)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("key init: {e}"))?;
 
+    // The manifest arrives from the sender: chunks must tile the file exactly
+    // and the file must fit on disk, or a hostile offset grows a giant file.
+    crate::chunkstore::validate_layout(manifest.file_size, manifest.chunks.iter().map(|c| (c.offset, c.pt_len)))?;
+    crate::ensure_free_space(&crate::vorp_save_dir()?, manifest.file_size)?;
+
     // Preflight: confirm we hold every ciphertext chunk before writing a byte.
     let ct_hashes: Vec<String> = manifest.chunks.iter().map(|c| c.ct_hash.clone()).collect();
     let have = crate::chunkstore::chunks_have(ct_hashes)?;
@@ -189,6 +194,9 @@ pub fn p2p_unseal_assemble(
                 .map_err(|e| format!("decrypt chunk {}: {e} (wrong key or corrupt ciphertext)", c.index))?;
             if blake3::hash(&pt).to_hex().to_string() != c.pt_hash {
                 return Err(format!("chunk {} plaintext hash mismatch after decrypt", c.index));
+            }
+            if pt.len() as u64 != c.pt_len as u64 {
+                return Err(format!("chunk {} is {} bytes, manifest says {}", c.index, pt.len(), c.pt_len));
             }
             file.seek(SeekFrom::Start(c.offset)).map_err(|e| e.to_string())?;
             file.write_all(&pt).map_err(|e| e.to_string())?;
@@ -307,6 +315,35 @@ mod tests {
         let res = p2p_unseal_assemble(manifest, key, prefix);
         assert!(res.is_err(), "unseal with a missing chunk must fail");
         assert!(res.unwrap_err().contains("missing from store"));
+
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// A released manifest whose offsets don't tile the declared file size
+    /// (here: one chunk moved a terabyte out) must be refused before any
+    /// file is created, not seek-written into a giant sparse file.
+    #[test]
+    fn unseal_rejects_hostile_layout() {
+        let original = make_buffer();
+        let src = write_temp(&original);
+        let (key, prefix) = key_prefix();
+
+        let manifest = p2p_seal_file(src.to_string_lossy().to_string(), key.clone(), prefix.clone())
+            .expect("seal");
+
+        let mut far = manifest.clone();
+        far.chunks.last_mut().unwrap().offset = 1u64 << 40;
+        let err = p2p_unseal_assemble(far, key.clone(), prefix.clone()).unwrap_err();
+        assert!(err.contains("contiguous"), "{err}");
+
+        let mut short = manifest.clone();
+        short.file_size += 1;
+        let err = p2p_unseal_assemble(short, key.clone(), prefix.clone()).unwrap_err();
+        assert!(err.contains("file size"), "{err}");
+
+        let mut huge = manifest;
+        huge.file_size = u64::MAX;
+        assert!(p2p_unseal_assemble(huge, key, prefix).is_err());
 
         let _ = std::fs::remove_file(&src);
     }

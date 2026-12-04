@@ -19,6 +19,7 @@ import {
   BatchGetCommand, BatchWriteCommand, ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { authMiddleware, type JWTPayload } from "../auth.js";
+import { rateLimitPerUser } from "../middleware/rateLimit.js";
 import { db, getUserById, getFriendRecord, USERS_TABLE } from "../db.js";
 import { ensureTable } from "../util/ensureTable.js";
 import { AI_STORAGE_BYTES } from "../limits.js";
@@ -1045,11 +1046,14 @@ async function cleanupOrphanAiFiles(maxDeletes: number): Promise<{ deleted: numb
 
 // ─── Members ────────────────────────────────────────────────────────────────
 
-router.post("/:id/members", async (req, res) => {
+router.post("/:id/members", rateLimitPerUser({ capacity: 30, refillPerSec: 0.2, bucket: "ws-members" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
-    const ws = await loadForMember(req.params.id, userId);
+    const ws = await loadForMember(String(req.params.id), userId);
     if (!ws) { res.status(404).json({ error: "Workspace not found" }); return; }
+    // Only the owner decides who's in. Otherwise any member could pull their
+    // own friends (strangers to the owner) into someone else's workspace.
+    if (ws.ownerId !== userId) { res.status(403).json({ error: "Only the person who made it can add people" }); return; }
     const me = ws.members.find(m => m.userId === userId)!;
     const ids: string[] = Array.isArray(req.body?.userIds) ? [...new Set<string>(req.body.userIds.map(String))] : [];
     const current = dedupeMembers(ws.members);
@@ -1119,10 +1123,10 @@ router.delete("/:id/members/:memberId", async (req, res) => {
 
 // ─── Files ──────────────────────────────────────────────────────────────────
 
-router.post("/:id/files", async (req, res) => {
+router.post("/:id/files", rateLimitPerUser({ capacity: 30, refillPerSec: 0.2, bucket: "ws-files" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
-    const ws = await loadForMember(req.params.id, userId);
+    const ws = await loadForMember(String(req.params.id), userId);
     if (!ws) { res.status(404).json({ error: "Workspace not found" }); return; }
     const me = ws.members.find(m => m.userId === userId)!;
     const name = safeFileName(String(req.body?.name || ""), 200, "");
@@ -1357,13 +1361,13 @@ async function fitContext(
 /** Some models write their reasoning into the answer between <think> tags. */
 const stripThinking = (s: string) => s.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 
-router.post("/:id/ask", async (req, res) => {
+router.post("/:id/ask", rateLimitPerUser({ capacity: 30, refillPerSec: 0.2, bucket: "ws-ask" }), async (req, res) => {
   const { userId } = (req as any).user as JWTPayload;
   let ws: Workspace | null = null;
   let lock = 0;
   let answeringSince = 0;
   try {
-    ws = await loadForMember(req.params.id, userId);
+    ws = await loadForMember(String(req.params.id), userId);
     if (!ws) { res.status(404).json({ error: "Workspace not found" }); return; }
     if (!aiKey()) { res.status(503).json({ error: "VORP AI isn't switched on yet. Try again later." }); return; }
     const question = String(req.body?.text || "").trim().slice(0, 8000);

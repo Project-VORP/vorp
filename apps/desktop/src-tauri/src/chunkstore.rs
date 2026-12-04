@@ -254,6 +254,10 @@ pub fn chunk_get(hash: String) -> Result<tauri::ipc::Response, String> {
 /// every chunk used, so a file we just assembled keeps its chunks hot in LRU.
 #[tauri::command(async)]
 pub fn chunk_assemble(manifest: Manifest, out_path: String) -> Result<String, String> {
+    // The manifest is the sender's: check its layout and that it fits on
+    // disk before a file is even created.
+    validate_layout(manifest.file_size, manifest.chunks.iter().map(|c| (c.offset, c.len)))?;
+    crate::ensure_free_space(&crate::vorp_save_dir()?, manifest.file_size)?;
     // out_path is "<receive folder>/<fileName from the sender's manifest>".
     // That name is untrusted: it used to be opened as-is with truncate, so
     // "../.." escaped the folder and a same-named existing file was silently
@@ -298,8 +302,53 @@ fn resolve_assemble_dest(out_path: &str) -> Result<(std::fs::File, std::path::Pa
     crate::create_unique_in_vorp(&parts.join("/"))
 }
 
+/// Largest file a manifest can describe: the chunker never emits more than
+/// MAX_MANIFEST_CHUNKS chunks of at most MAX_SIZE bytes each (~122 GiB).
+pub(crate) const MAX_ASSEMBLE_BYTES: u64 =
+    crate::chunker::MAX_MANIFEST_CHUNKS as u64 * crate::chunker::MAX_SIZE as u64;
+
+/// Check a sender-supplied chunk layout before anything touches disk. The
+/// offsets come off the wire, and a seek-write at a huge offset makes the
+/// receiver allocate a giant file (disk fill). Requires: chunks tile the file
+/// exactly — each offset equals the sum of the previous lengths, every length
+/// is 1..=MAX_SIZE, the total equals `file_size` — and `file_size` is within
+/// what any real manifest can describe. Shared with prestage_seal's unseal.
+pub(crate) fn validate_layout(
+    file_size: u64,
+    chunks: impl ExactSizeIterator<Item = (u64, u32)>,
+) -> Result<(), String> {
+    if file_size > MAX_ASSEMBLE_BYTES {
+        return Err(format!("manifest file size {file_size} exceeds the {MAX_ASSEMBLE_BYTES}-byte limit"));
+    }
+    if chunks.len() > crate::chunker::MAX_MANIFEST_CHUNKS {
+        return Err(format!(
+            "manifest has {} chunks (limit {})",
+            chunks.len(),
+            crate::chunker::MAX_MANIFEST_CHUNKS
+        ));
+    }
+    let mut expected: u64 = 0;
+    for (i, (offset, len)) in chunks.enumerate() {
+        if len == 0 || len > crate::chunker::MAX_SIZE {
+            return Err(format!("manifest chunk {i} has invalid length {len}"));
+        }
+        if offset != expected {
+            return Err(format!("manifest chunk {i} is at offset {offset}, expected {expected} (chunks must be contiguous)"));
+        }
+        expected += len as u64;
+        if expected > file_size {
+            return Err(format!("manifest chunks overrun the declared file size {file_size}"));
+        }
+    }
+    if expected != file_size {
+        return Err(format!("manifest chunks cover {expected} bytes but the file size is {file_size}"));
+    }
+    Ok(())
+}
+
 fn assemble_into(manifest: &Manifest, mut file: std::fs::File) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
+    validate_layout(manifest.file_size, manifest.chunks.iter().map(|c| (c.offset, c.len)))?;
     let root = store_root()?;
 
     // Pre-flight: confirm we hold every chunk. Cheaper to fail here than to
@@ -323,6 +372,11 @@ fn assemble_into(manifest: &Manifest, mut file: std::fs::File) -> Result<(), Str
         // against on-disk corruption producing a silently wrong file).
         if blake3::hash(&bytes).to_hex().to_string() != c.hash {
             return Err(format!("stored chunk {} failed hash check", c.hash));
+        }
+        // The validated layout is only true if each chunk really is the
+        // length the manifest claims.
+        if bytes.len() as u64 != c.len as u64 {
+            return Err(format!("chunk {} is {} bytes, manifest says {}", c.hash, bytes.len(), c.len));
         }
         file.seek(SeekFrom::Start(c.offset)).map_err(|e| e.to_string())?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -427,5 +481,52 @@ mod tests {
         assert!(got == original, "assembled bytes differ from original");
 
         let _ = std::fs::remove_file(&saved);
+    }
+
+    fn h() -> String {
+        "a".repeat(64)
+    }
+
+    /// Sender-supplied offsets must tile the file exactly; anything else
+    /// (gaps, overlaps, huge offsets, zero/oversized chunks, size mismatch,
+    /// absurd file sizes) is refused before a byte is written.
+    #[test]
+    fn manifest_layout_is_validated() {
+        let ok = |size: u64, v: &[(u64, u32)]| validate_layout(size, v.iter().copied());
+        assert!(ok(0, &[]).is_ok());
+        assert!(ok(30, &[(0, 10), (10, 20)]).is_ok());
+
+        // Huge offset → would grow a giant sparse file.
+        assert!(ok(10, &[(1u64 << 40, 10)]).is_err());
+        // Gap and overlap.
+        assert!(ok(30, &[(0, 10), (15, 15)]).is_err());
+        assert!(ok(30, &[(0, 10), (5, 20)]).is_err());
+        // Zero-length and oversized chunks.
+        assert!(ok(10, &[(0, 0), (0, 10)]).is_err());
+        assert!(ok(crate::chunker::MAX_SIZE as u64 + 1, &[(0, crate::chunker::MAX_SIZE + 1)]).is_err());
+        // Total short of / past the declared size.
+        assert!(ok(40, &[(0, 10), (10, 20)]).is_err());
+        assert!(ok(20, &[(0, 10), (10, 20)]).is_err());
+        // Declared size beyond any real manifest.
+        assert!(ok(MAX_ASSEMBLE_BYTES + 1, &[]).is_err());
+        assert!(ok(u64::MAX, &[]).is_err());
+    }
+
+    /// The hostile manifest never reaches the seek-write: assemble_into
+    /// rejects it and the output file stays empty.
+    #[test]
+    fn assemble_rejects_hostile_offsets() {
+        let manifest = Manifest {
+            file_name: "evil.bin".into(),
+            file_size: 10,
+            chunker_version: crate::chunker::CHUNKER_VERSION,
+            chunks: vec![crate::chunker::ChunkRef { hash: h(), offset: 1u64 << 40, len: 10 }],
+        };
+        let out = std::env::temp_dir().join(format!("vorp-assemble-evil-{}-{}.bin", std::process::id(), now_ms()));
+        let f = std::fs::File::create(&out).unwrap();
+        let err = assemble_into(&manifest, f).unwrap_err();
+        assert!(err.contains("offset"), "{err}");
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
+        let _ = std::fs::remove_file(&out);
     }
 }

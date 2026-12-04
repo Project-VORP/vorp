@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { signContactToken, verifyContactToken, getClientIp } from "../auth.js";
+import { signContactToken, verifyContactToken, getClientIp, emailCodeHash } from "../auth.js";
 import { sendEmail, contactOtpEmail, contactMessageEmail } from "../util/email.js";
 import { enforceRateLimits, hitRateLimit } from "../middleware/rateLimit.js";
 
@@ -44,11 +44,6 @@ function generateOtp(): string {
   }
 }
 
-async function sha256Hex(s: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
-}
-
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -68,7 +63,7 @@ router.post("/request-otp", async (req, res) => {
       { bucket: "contact-otp-email-1h", id: email, limit: 3, windowSec: 3600 },
     ], "Slow down — too many requests. Please try again later."))) return;
     const code = generateOtp();
-    const token = signContactToken({ email, otpHash: await sha256Hex(code) });
+    const token = signContactToken({ email, otpHash: await emailCodeHash("contact", email, code) });
     const tpl = contactOtpEmail(email, code);
     await sendEmail({ to: email, subject: tpl.subject, html: tpl.html, text: tpl.text });
     res.json({ ok: true, token });
@@ -113,7 +108,7 @@ router.post("/", async (req, res) => {
       res.status(401).json({ error: "Invalid verification code." });
       return;
     }
-    if (!constantTimeEqual(await sha256Hex(otp), payload.otpHash)) {
+    if (!constantTimeEqual(await emailCodeHash("contact", payload.email, String(otp)), payload.otpHash)) {
       res.status(401).json({ error: "Wrong code. Try again." });
       return;
     }

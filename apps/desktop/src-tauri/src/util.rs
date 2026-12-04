@@ -24,17 +24,52 @@ pub fn http() -> &'static reqwest::Client {
     })
 }
 
-/// Uploads (presigned PUTs) may only go to S3 or our own API. Anything else
-/// means a compromised webview is trying to exfiltrate a local file.
+/// The app's own S3 bucket(s) (QUEUE_BUCKET in apps/api and
+/// workers/api/wrangler.toml). Presigned uploads may target only these.
+const UPLOAD_BUCKETS: &[&str] = &["vorp-file-queue"];
+
+/// "s3.amazonaws.com" or "s3.<region>.amazonaws.com" (region = a-z, 0-9, '-').
+fn is_s3_endpoint(host: &str) -> bool {
+    if host == "s3.amazonaws.com" {
+        return true;
+    }
+    host.strip_prefix("s3.")
+        .and_then(|h| h.strip_suffix(".amazonaws.com"))
+        .map_or(false, |region| {
+            !region.is_empty() && region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Uploads (presigned PUTs) may only go to OUR S3 bucket or our own API.
+/// Any *.amazonaws.com used to pass, which includes buckets anyone can
+/// create — so a compromised webview could exfiltrate a local file to an
+/// attacker's bucket. Accepts virtual-hosted (`<bucket>.s3[.<region>].
+/// amazonaws.com`) and path-style (`s3[.<region>].amazonaws.com/<bucket>/…`).
 pub fn check_upload_url(url: &str) -> Result<(), String> {
     let u = reqwest::Url::parse(url).map_err(|_| "invalid upload URL".to_string())?;
     if u.scheme() != "https" {
         return Err("upload URL must be https".into());
     }
+    if u.port().is_some() {
+        return Err("upload URL must not set a port".into());
+    }
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    let ok = host == "projectvorp.com"
-        || host.ends_with(".projectvorp.com")
-        || host.ends_with(".amazonaws.com");
+    if host == "projectvorp.com" || host.ends_with(".projectvorp.com") {
+        return Ok(());
+    }
+    let ok = if is_s3_endpoint(&host) {
+        // Path-style: first path segment is the bucket.
+        u.path_segments()
+            .and_then(|mut s| s.next())
+            .map_or(false, |b| UPLOAD_BUCKETS.contains(&b))
+    } else {
+        // Virtual-hosted: "<bucket>." prefix on an S3 endpoint.
+        UPLOAD_BUCKETS.iter().any(|b| {
+            host.strip_prefix(b)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .map_or(false, is_s3_endpoint)
+        })
+    };
     if !ok {
         return Err(format!("upload host not allowed: {host}"));
     }
@@ -225,9 +260,23 @@ mod tests {
 
     #[test]
     fn upload_url_allow_list() {
-        assert!(check_upload_url("https://vorp-bucket.s3.us-east-1.amazonaws.com/x?sig=1").is_ok());
+        assert!(check_upload_url("https://vorp-file-queue.s3.us-east-1.amazonaws.com/x?sig=1").is_ok());
+        assert!(check_upload_url("https://vorp-file-queue.s3.amazonaws.com/q/a.bin").is_ok());
+        assert!(check_upload_url("https://s3.us-east-1.amazonaws.com/vorp-file-queue/x?sig=1").is_ok());
+        assert!(check_upload_url("https://s3.amazonaws.com/vorp-file-queue/x").is_ok());
         assert!(check_upload_url("https://projectvorp.com/api/x").is_ok());
-        assert!(check_upload_url("http://vorp-bucket.s3.amazonaws.com/x").is_err());
+        assert!(check_upload_url("http://vorp-file-queue.s3.amazonaws.com/x").is_err());
+        // Someone else's bucket on real S3 hosts.
+        assert!(check_upload_url("https://vorp-bucket.s3.us-east-1.amazonaws.com/x").is_err());
+        assert!(check_upload_url("https://attacker.s3.amazonaws.com/x").is_err());
+        assert!(check_upload_url("https://s3.us-east-1.amazonaws.com/attacker/vorp-file-queue/x").is_err());
+        assert!(check_upload_url("https://vorp-file-queue-evil.s3.amazonaws.com/x").is_err());
+        assert!(check_upload_url("https://evil.vorp-file-queue.s3.amazonaws.com/x").is_err());
+        // Other AWS services / lookalike hosts.
+        assert!(check_upload_url("https://vorp-file-queue.execute-api.us-east-1.amazonaws.com/x").is_err());
+        assert!(check_upload_url("https://vorp-file-queue.s3.us-east-1.amazonaws.com.evil.com/x").is_err());
+        assert!(check_upload_url("https://vorp-file-queue.s3.amazonaws.com:8443/x").is_err());
+        assert!(check_upload_url("https://s3.amazonaws.com/").is_err());
         assert!(check_upload_url("https://evil.com/x").is_err());
         assert!(check_upload_url("https://amazonaws.com.evil.com/x").is_err());
         assert!(check_upload_url("https://evilprojectvorp.com/x").is_err());

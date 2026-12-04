@@ -26,6 +26,9 @@ export function TermSessionPanel({ deps, friends, invite, onClearInvite }: Props
   const [folder, setFolder] = useState("");
   const [busy, setBusy] = useState(false);
   const [inviting, setInviting] = useState(false);
+  // Letting a friend type is a big deal (Claude can run commands), so it
+  // always goes through this confirm first. Taking it back is instant.
+  const [confirmType, setConfirmType] = useState<{ id: string; name: string } | null>(null);
   const [, force] = useState(0);
 
   useEffect(() => { openStartCb = () => setStarting(true); return () => { openStartCb = null; }; }, []);
@@ -83,6 +86,26 @@ export function TermSessionPanel({ deps, friends, invite, onClearInvite }: Props
         </div>
       )}
 
+      {confirmType && isHost && term?.people.some(p => p.id === confirmType.id) && (
+        <div className="tsp-modal" onClick={() => setConfirmType(null)}>
+          <div className="tsp-dialog" onClick={e => e.stopPropagation()}>
+            <div className="tsp-title">Let {confirmType.name} type?</div>
+            <p className="tsp-dim">
+              {confirmType.name} will be able to run commands on your PC through Claude. They could open, change or
+              delete your files, just like you can.
+            </p>
+            <p className="tsp-dim tsp-small">Only say yes for someone you trust. You can turn it off any time.</p>
+            <div className="tsp-actions">
+              <button className="tsp-btn tsp-quiet" autoFocus onClick={() => setConfirmType(null)}>Cancel</button>
+              <button className="tsp-btn tsp-primary" onClick={() => {
+                setCanType(confirmType.id, true);
+                setConfirmType(null);
+              }}>Let them type</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {invite && (term?.id !== invite.roomId) && (
         // Above the session card if one is open, so a new invite is never hidden.
         <div className="tsp-toast" style={term ? { bottom: 290 } : undefined}>
@@ -118,7 +141,10 @@ export function TermSessionPanel({ deps, friends, invite, onClearInvite }: Props
                 <span className="tsp-ellipsis">{p.name}{p.host ? " (host)" : ""}</span>
                 {isHost && !p.host ? (
                   <label className="tsp-toggle" title="Let them type into Claude">
-                    <input type="checkbox" checked={!!p.canType} onChange={e => setCanType(p.id, e.target.checked)} />
+                    <input type="checkbox" checked={!!p.canType} onChange={e => {
+                      if (e.target.checked) setConfirmType({ id: p.id, name: p.name });
+                      else setCanType(p.id, false);
+                    }} />
                     <span>Can type</span>
                   </label>
                 ) : (

@@ -5,6 +5,7 @@ import { GetCommand, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { db, TRANSFERS_TABLE, recordTransfer, getTransfersByUser, updateUserUsage, getUserById, hideTransferFor } from "../db.js";
 import { relationship } from "../util/friendship.js";
 import { getUserSummaries } from "../util/users.js";
+import { rateLimitPerUser } from "../middleware/rateLimit.js";
 
 const router = Router();
 router.use(authMiddleware);
@@ -21,7 +22,7 @@ router.use(authMiddleware);
  * which side they were on, and `otherUsername` holds the display name of
  * the other party.
  */
-router.post("/", async (req, res) => {
+router.post("/", rateLimitPerUser({ capacity: 120, refillPerSec: 0.5, bucket: "transfers-record" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { fileName, fileSize, receiverId, direction } = req.body;

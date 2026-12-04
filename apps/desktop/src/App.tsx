@@ -3019,6 +3019,8 @@ function App() {
                 keyB64: enc.key,
                 noncePrefixB64: enc.noncePrefix,
                 chunkPlainSize: enc.chunkPlainSize,
+                // Lets the decryptor reject a download cut short at a chunk boundary.
+                expectedSize: item.fileSize > 0 ? item.fileSize : null,
               });
             } else if (enc) {
               throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
@@ -3151,6 +3153,35 @@ function App() {
     }
   }, [friends, transfers]);
 
+  // Bridge-initiated sends wait for the user to say yes in the app. A file
+  // name a friend sent can carry text that tries to talk the user's Claude
+  // into mailing out something private (~/.ssh, say), so Claude alone can
+  // never make a file leave this PC. No answer in 2 minutes = cancelled.
+  type BridgeAsk = { key: number; fileName: string; path: string; size: number; to: string };
+  const [bridgeAsks, setBridgeAsks] = useState<BridgeAsk[]>([]);
+  const bridgeAnswerRef = useRef(new Map<number, (ok: boolean) => void>());
+  const bridgeAskSeq = useRef(0);
+  const askBridgeSendRef = useRef((a: Omit<BridgeAsk, "key">): Promise<boolean> => {
+    const key = ++bridgeAskSeq.current;
+    return new Promise<boolean>((resolve) => {
+      const finish = (ok: boolean) => {
+        if (!bridgeAnswerRef.current.has(key)) return;
+        window.clearTimeout(timer);
+        bridgeAnswerRef.current.delete(key);
+        setBridgeAsks(q => q.filter(x => x.key !== key));
+        resolve(ok);
+      };
+      const timer = window.setTimeout(() => finish(false), 2 * 60 * 1000);
+      bridgeAnswerRef.current.set(key, finish);
+      setBridgeAsks(q => [...q, { ...a, key }]);
+      // Bring VORP forward so the question is actually seen.
+      import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
+        const w = getCurrentWindow();
+        await w.show(); await w.unminimize(); await w.setFocus();
+      }).catch(() => {});
+    });
+  });
+
   // Agent bridge relay. The Rust loopback door (bridge.rs) parks each HTTP
   // request and emits bridge-request; this side owns the friends list and
   // the real send path, answers, and unparks it via bridge_respond. This is
@@ -3204,8 +3235,11 @@ function App() {
             if (!path) { await answer({ ok: false, error: "path required" }); return; }
             const size = await invoke<number>("get_file_size", { path });
             if (size > 100 * 1024 * 1024) { await answer({ ok: false, error: "over 100 MB: bridge sends cap at 100 MB for now" }); return; }
+            const fileName = path.split(/[\\/]/).pop() || "file";
+            const approved = await askBridgeSendRef.current({ fileName, path, size, to: friend.username });
+            if (!approved) { await answer({ ok: false, error: "the user didn't approve this send in VORP, so nothing was sent" }); return; }
             const bytes: number[] = await invoke("read_file_bytes", { path });
-            const file = new File([new Uint8Array(bytes)], path.split(/[\\/]/).pop() || "file");
+            const file = new File([new Uint8Array(bytes)], fileName);
             const outcome = await sendFileToFriendRef.current(friend.friendId, file, { sourcePath: path });
             await answer({ ok: true, result: outcome === "outbox" ? "queued: friend offline, delivers when they return" : "sent", to: friend.username });
             return;
@@ -11340,6 +11374,34 @@ function App() {
           </div>
         )}
 
+        {/* Claude (via the local bridge) wants to send a file: ask first. */}
+        {bridgeAsks[0] && (() => {
+          const a = bridgeAsks[0];
+          const decide = (ok: boolean) => bridgeAnswerRef.current.get(a.key)?.(ok);
+          return (
+            <div className="vorp-overlay" style={{ zIndex: 10000 }} onClick={() => decide(false)}>
+              <div className="vorp-popup glass-panel" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 420, width: "90vw" }}>
+                <div className="vorp-title">Send this file?</div>
+                <p style={{ fontSize: 13, color: "var(--text-dim)", lineHeight: 1.55, margin: "0 0 12px" }}>
+                  Claude wants to send a file from your PC to <b style={{ color: "var(--text)" }}>{a.to}</b>.
+                  Only say yes if you asked for this.
+                </p>
+                <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--glass)", border: "1px solid var(--glass-border)", fontSize: 13 }}>
+                  <div style={{ fontWeight: 600, wordBreak: "break-all" }}>{a.fileName}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginTop: 4, wordBreak: "break-all" }}>{formatSize(a.size)} · {a.path}</div>
+                </div>
+                {bridgeAsks.length > 1 && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-dim)", marginTop: 8 }}>{bridgeAsks.length - 1} more waiting after this one.</div>
+                )}
+                <div style={{ display: "flex", gap: 8, marginTop: 16, justifyContent: "flex-end" }}>
+                  <button className="btn btn-ghost" autoFocus onClick={() => decide(false)} style={{ padding: "8px 20px", fontSize: 11 }}>Cancel</button>
+                  <button className="btn btn-primary" onClick={() => decide(true)} style={{ padding: "8px 20px", fontSize: 11 }}>Send</button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Preview Modal */}
         {previewUrl && (
           <div className="vorp-overlay" onClick={() => { setPreviewUrl(null); setPreviewName(""); setPreviewType(null); }}>
@@ -11988,7 +12050,7 @@ function App() {
                   showToast("VORP can only open files in your VORP folder or files you picked yourself.");
                   return;
                 }
-                if (result === "revealed") showToast("Shown in its folder. VORP doesn't open programs or scripts directly.");
+                if (result === "revealed") showToast("Shown in its folder. VORP only opens photos, videos, music and documents directly.");
               },
               receiveFolder: async () => (await import("@tauri-apps/api/core")).invoke<string>("get_receive_folder"),
               // Same path as right-click Send to Friend: big files stay on disk

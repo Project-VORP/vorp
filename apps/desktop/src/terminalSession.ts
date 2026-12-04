@@ -102,6 +102,20 @@ const watchers = new Map<string, Watcher>();
 // The signaling worker tracks one room per connection, so handshakes run one at a time.
 let connectQueue: Promise<void> = Promise.resolve();
 
+/**
+ * Is this offer/answer/ICE relay from the peer we expect, for this room?
+ * The signaling server only relays these between the two people in a room
+ * (and joining is invite-only), and stamps who sent it (`fromUserId`) and
+ * the room (`roomId`). Anything stamped for someone or somewhere else is
+ * dropped. Older servers don't stamp; then room membership is the only
+ * guard, and the handshake-state checks at each call site still apply.
+ */
+function fromPeer(msg: any, roomId: string, peerId: string): boolean {
+  if (msg.roomId !== undefined && msg.roomId !== roomId) return false;
+  if (msg.fromUserId !== undefined && msg.fromUserId !== peerId) return false;
+  return true;
+}
+
 function sendTo(dc: RTCDataChannel | null, msg: unknown) {
   if (dc && dc.readyState === "open") { try { dc.send(JSON.stringify(msg)); } catch {} }
 }
@@ -255,8 +269,13 @@ async function hostConnect(deps: TermDeps, roomId: string): Promise<void> {
   pc.onconnectionstatechange = () => { if (pc.connectionState === "failed") abort(new Error("connection failed")); };
   // Offer/answer/ICE relays carry no roomId, so this must only be
   // registered while this handshake owns the signaling connection.
+  let offerSent = false;
   const rtc = (msg: any) => {
+    if (msg.type !== "answer" && msg.type !== "ice-candidate") return;
+    if (!fromPeer(msg, roomId, w.userId) || watchers.get(roomId) !== w) return;
     if (msg.type === "answer") {
+      // One answer, and only to the offer we actually sent.
+      if (!offerSent || hasRemote || pc.signalingState !== "have-local-offer") return;
       pc.setRemoteDescription(msg.sdp).then(() => {
         hasRemote = true;
         pendingIce.forEach((c) => pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}));
@@ -312,7 +331,7 @@ async function hostConnect(deps: TermDeps, roomId: string): Promise<void> {
     ws.send(JSON.stringify({ type: "create-room", roomId }));
     await Promise.race([
       new Promise<void>((resolve) => {
-        joinH = (msg: any) => { if (msg.type === "peer-joined") resolve(); };
+        joinH = (msg: any) => { if (msg.type === "peer-joined" && fromPeer(msg, roomId, w.userId)) resolve(); };
         deps.addHandler(joinH);
       }),
       timeout(10000, "room timeout"),
@@ -321,6 +340,7 @@ async function hostConnect(deps: TermDeps, roomId: string): Promise<void> {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     ws.send(JSON.stringify({ type: "offer", sdp: offer }));
+    offerSent = true;
     // Hold the signaling connection until the channel is up, so the next
     // handshake can't steal this one's answer / ICE.
     await Promise.race([opened, timeout(CONNECT_TIMEOUT_MS, "connect timeout"), aborted]);
@@ -392,8 +412,14 @@ export async function joinTermSession(deps: TermDeps, inv: TermInvite): Promise<
   const pendingIce: RTCIceCandidateInit[] = [];
   let hasRemote = false;
   pc.onicecandidate = (e) => { if (e.candidate) deps.ws()?.send(JSON.stringify({ type: "ice-candidate", candidate: e.candidate.toJSON() })); };
+  let gotOffer = false;
   const rtc = (msg: any) => {
+    if (msg.type !== "offer" && msg.type !== "ice-candidate") return;
+    // Only the host who invited us, in the room they invited us to.
+    if (!fromPeer(msg, inv.roomId, inv.senderId) || !live() || watcherPc !== pc) return;
     if (msg.type === "offer") {
+      if (gotOffer) return;
+      gotOffer = true;
       pc.setRemoteDescription(msg.sdp).then(async () => {
         hasRemote = true;
         pendingIce.forEach((c) => pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}));
@@ -483,7 +509,7 @@ export async function joinTermSession(deps: TermDeps, inv: TermInvite): Promise<
     joined = await new Promise<boolean>((resolve) => {
       const t = setTimeout(() => resolve(false), 5000);
       h = (msg: any) => {
-        if (msg.type === "room-joined") { clearTimeout(t); resolve(true); }
+        if (msg.type === "room-joined" && msg.roomId === inv.roomId) { clearTimeout(t); resolve(true); }
         else if (msg.type === "error" && msg.message === "Room not found") { clearTimeout(t); resolve(false); }
       };
       deps.addHandler(h);

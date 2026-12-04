@@ -169,6 +169,22 @@ function Markdown({ text }: { text: string }) {
 
 // ─── Panel ──────────────────────────────────────────────────────────────────
 
+
+// Mirrors SAFE_OPEN_EXTS in src-tauri/src/lib.rs (open_path): only plain
+// media and documents open directly; anything else is shown in its folder.
+// The Rust side is what enforces it; this only picks the right label.
+const OPENS_DIRECTLY = new Set([
+  "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif",
+  "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpg", "mpeg", "3gp",
+  "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aif", "aiff",
+  "pdf", "txt", "md", "csv", "json", "log", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+]);
+function opensDirectly(name: string): boolean {
+  const n = name.replace(/[. ]+$/, "").toLowerCase();
+  const i = n.lastIndexOf(".");
+  return i >= 0 && OPENS_DIRECTLY.has(n.slice(i + 1));
+}
+
 export function WorkspacePanel({ open, onClose, api, me, friends, actions }: Props) {
   const [list, setList] = useState<Workspace[] | null>(null);
   const [selId, setSelId] = useState<string | null>(null);
@@ -586,7 +602,7 @@ export function WorkspacePanel({ open, onClose, api, me, friends, actions }: Pro
             <div className="wsp-file-list">
               {ws.files.length === 0 && <div className="wsp-dim wsp-pad wsp-small">No files yet. Add one and it goes to everyone here.</div>}
               {[...ws.files].reverse().map(f => (
-                <div key={f.fileId} className="wsp-file" onClick={() => openFile(f)} title={`Open ${f.name}`}>
+                <div key={f.fileId} className="wsp-file" onClick={() => openFile(f)} title={opensDirectly(f.name) ? `Open ${f.name}` : `Show ${f.name} in its folder`}>
                   <div className="wsp-file-name">{f.name}</div>
                   <div className="wsp-file-meta">
                     {fmtSize(f.size)} · {f.fromName}{!f.aiReadable && <span className="wsp-tag" title={f.aiNote ? `VORP AI can't read it: ${f.aiNote}` : undefined}>AI can't read</span>}
@@ -610,7 +626,9 @@ export function WorkspacePanel({ open, onClose, api, me, friends, actions }: Pro
                 <div className="wsp-dim wsp-small wsp-ellipsis">{ws.members.map(m => m.userId === me.userId ? "You" : m.username).join(", ")}</div>
               </div>
               <div style={{ display: "flex", gap: 6, position: "relative" }}>
-                <button className="wsp-btn" onClick={() => setInviting(v => !v)}>Add people</button>
+                {ws.ownerId === me.userId && (
+                  <button className="wsp-btn" onClick={() => setInviting(v => !v)}>Add people</button>
+                )}
                 <button className="wsp-btn wsp-btn-quiet" onClick={leaveOrDelete}>
                   {ws.ownerId === me.userId
                     ? (confirmLeave ? "Delete for everyone?" : "Delete")

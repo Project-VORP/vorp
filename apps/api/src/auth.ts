@@ -46,6 +46,20 @@ export function verifyToken(token: string): JWTPayload {
   }) as JWTPayload;
 }
 
+// Hash of an emailed code for the stateless tokens below. These tokens go to
+// the client and JWT payloads are only base64, so a plain hash of a 6-digit
+// code could be brute-forced offline in under a second. Keying it with the
+// server secret (and binding purpose + email) makes the token useless without
+// actually receiving the email.
+export async function emailCodeHash(purpose: string, email: string, code: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(getJwtSecret()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(`${purpose}|${email}|${code.trim()}`));
+  return Array.from(new Uint8Array(mac)).map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
 // Short-lived token issued when an unauthenticated user requests a
 // registration OTP. Carries the email + OTP hash so /auth/register can
 // verify both without us needing a server-side pending-registrations

@@ -23,3 +23,11 @@ service = "vorp-api"
 # ?uid=<userId>; older clients still work through a Worker-side bridge.
 # [vars]
 # SIGNAL_SHARDS = "4"
+
+# Auth: set JWT_SECRET as a secret (same value as the vorp-api worker) and
+# SIGNAL_REQUIRE_AUTH = "1". With SIGNAL_REQUIRE_AUTH = "1" every register
+# must carry a valid session JWT for the claimed userId; if JWT_SECRET is
+# missing the worker refuses all registers (fails closed) and logs it once.
+#   wrangler secret put JWT_SECRET
+# [vars]
+# SIGNAL_REQUIRE_AUTH = "1"

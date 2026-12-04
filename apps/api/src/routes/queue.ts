@@ -8,7 +8,7 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { authMiddleware, type JWTPayload } from "../auth.js";
 import { db, getUserById, recordTransfer } from "../db.js";
-import { PutCommand, QueryCommand, DeleteCommand, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import { PutCommand, QueryCommand, DeleteCommand, ScanCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
 import { RELAY_MAX_BYTES, RELAY_LIMIT_LABEL, STORAGE_LIMIT_BYTES, STORAGE_RETENTION_DAYS } from "../limits.js";
 import { relationship } from "../util/friendship.js";
 import { attachmentDisposition, copySource } from "../util/s3keys.js";
@@ -16,6 +16,9 @@ import { cleanFileName, BAD_FILE_NAME_ERROR } from "../util/fileName.js";
 import { errorMessage } from "../util/errors.js";
 import { ensureGsi } from "../util/ensureIndex.js";
 import { getUserSummaries } from "../util/users.js";
+import { rateLimitPerUser } from "../middleware/rateLimit.js";
+import { ACCEPT_URL_EXPIRY_SEC } from "../util/queueCleanup.js";
+import { withStorageQuota } from "../util/storageQuota.js";
 
 const router: ReturnType<typeof Router> = Router();
 router.use(authMiddleware);
@@ -45,25 +48,31 @@ function pickPartSize(fileSize: number): number {
   return Math.max(MIN_PART_SIZE, ideal);
 }
 
-/** Presign one UploadPart. When the client told us up front whether its
- *  parts are encrypted (`encryptedParts` boolean on /send), the URL is bound
- *  to the exact byte length of that part, so S3 itself refuses oversize
- *  parts. Legacy clients that don't say get unbound URLs and rely on the
- *  size check at /complete. */
+/** Presign one UploadPart, always bound to the exact byte length of that
+ *  part (+ the GCM tag when the client said its parts are encrypted), so S3
+ *  itself refuses oversize parts. An unbound part URL accepted up to 5 GB
+ *  per part whatever size was declared. Clients that don't send the
+ *  `encryptedParts` flag are treated as plaintext; every current desktop
+ *  build sends it. */
 async function signPart(row: {
   s3Key: string; uploadId: string; fileSize: number; partSize: number;
-  encryptedParts?: boolean; lengthBound?: boolean;
+  encryptedParts?: boolean;
 }, partNumber: number) {
   const start = (partNumber - 1) * row.partSize;
   const end = Math.min(start + row.partSize, row.fileSize);
   const url = await getSignedUrl(s3, new UploadPartCommand({
     Bucket: BUCKET, Key: row.s3Key, UploadId: row.uploadId, PartNumber: partNumber,
-    ...(row.lengthBound ? { ContentLength: (end - start) + (row.encryptedParts ? GCM_TAG_BYTES : 0) } : {}),
+    ContentLength: (end - start) + (row.encryptedParts === true ? GCM_TAG_BYTES : 0),
   }), { expiresIn: PART_URL_EXPIRY_SEC });
   return { partNumber, url, start, end };
 }
 
-router.post("/send", async (req, res) => {
+/** Per-user caps on the routes that put bytes in S3. */
+const sendLimit = rateLimitPerUser({ capacity: 60, refillPerSec: 0.4, bucket: "queue-send" });
+const partUrlLimit = rateLimitPerUser({ capacity: 60, refillPerSec: 0.5, bucket: "queue-part-urls" });
+const vaultLimit = rateLimitPerUser({ capacity: 30, refillPerSec: 0.2, bucket: "queue-save-to-vault" });
+
+router.post("/send", sendLimit, async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { friendId, fileSize, mimeType, fallbackReason, fallbackFrom, clientVersion,
@@ -86,10 +95,16 @@ router.post("/send", async (req, res) => {
     const fileName = cleanFileName(req.body.fileName);
     if (!fileName) { res.status(400).json({ error: BAD_FILE_NAME_ERROR }); return; }
 
+    // Sending to yourself skipped the friend check below and gave anyone
+    // a free, unmetered S3 locker. The relay is for friends only.
+    if (friendId === userId) {
+      res.status(400).json({ error: "You can't send a file to yourself." });
+      return;
+    }
     // The recipient's app auto-downloads whatever lands in their queue, so
     // only people they've ACCEPTED as a friend may put files there. Blocks
-    // (either way) are covered too. Sending to yourself is harmless.
-    if (friendId !== userId) {
+    // (either way) are covered too.
+    {
       const rel = await relationship(userId, friendId);
       if (!rel.friends || rel.blocked) {
         res.status(403).json({ error: "You can only send files to friends who've accepted your request." });
@@ -167,14 +182,12 @@ router.post("/send", async (req, res) => {
       dbItem.uploadId = UploadId;
       dbItem.partSize = partSize;
       dbItem.partCount = partCount;
-      // A client that says up front whether it encrypts each part gets
-      // length-bound part URLs (S3 enforces each part's exact size).
-      if (typeof encryptedParts === "boolean") {
-        dbItem.lengthBound = true;
-        dbItem.encryptedParts = encryptedParts;
-      }
+      // Every part URL is length-bound (S3 enforces each part's exact
+      // size); the flag only says whether to allow the 16-byte GCM tag.
+      dbItem.lengthBound = true;
+      dbItem.encryptedParts = encryptedParts === true;
       const row = { s3Key, uploadId: UploadId!, fileSize: size, partSize,
-                    encryptedParts: dbItem.encryptedParts, lengthBound: dbItem.lengthBound };
+                    encryptedParts: dbItem.encryptedParts };
       // Lazy clients get the first few URLs and fetch the rest on demand
       // (POST /send/:queueId/part-urls), so URLs never go stale mid-upload
       // and one request never signs 10,000 URLs. Old clients still get all
@@ -201,7 +214,7 @@ router.post("/send", async (req, res) => {
 // Body: { recipientId, from, to } — 1-based part numbers, inclusive,
 // at most MAX_PART_URLS_PER_CALL per call. Sender-only; the upload must
 // still be in progress.
-router.post("/send/:queueId/part-urls", async (req, res) => {
+router.post("/send/:queueId/part-urls", partUrlLimit, async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { queueId } = req.params;
@@ -232,7 +245,7 @@ router.post("/send/:queueId/part-urls", async (req, res) => {
       return;
     }
     const row = { s3Key: item.s3Key, uploadId: item.uploadId, fileSize, partSize,
-                  encryptedParts: item.encryptedParts, lengthBound: item.lengthBound };
+                  encryptedParts: item.encryptedParts === true };
     const partUrls = await Promise.all(
       Array.from({ length: to - from + 1 }, (_, i) => signPart(row, from + i)),
     );
@@ -357,11 +370,14 @@ router.post("/send/:queueId/complete", async (req, res) => {
         : "SET #status = :status";
       const exprValues: Record<string, any> = { ":status": "pending", ":senderId": userId };
       if (encToStore) exprValues[":enc"] = encToStore;
+      // Never flip an already-accepted row (kept briefly for S3 cleanup,
+      // see /accept) back to pending, or it would be delivered twice.
+      exprValues[":accepted"] = "accepted";
       await db.send(new UpdateCommand({
         TableName: QUEUE_TABLE,
         Key: { recipientId, queueId },
         UpdateExpression: updateExpr,
-        ConditionExpression: "senderId = :senderId",
+        ConditionExpression: "senderId = :senderId AND #status <> :accepted",
         ExpressionAttributeNames: { "#status": "status" },
         ExpressionAttributeValues: exprValues,
       }));
@@ -467,6 +483,9 @@ router.post("/:queueId/unsend", async (req, res) => {
     const result = await db.send(new GetCommand({ TableName: QUEUE_TABLE, Key: { recipientId, queueId } }));
     if (!result.Item) { res.json({ ok: true, alreadyGone: true }); return; } // received or already removed
     if (result.Item.senderId !== userId) { res.status(403).json({ error: "Not authorized" }); return; }
+    // Accepted = already delivered; the row only lingers until the cleanup
+    // deletes its object, and the recipient may still be downloading it.
+    if (result.Item.status === "accepted") { res.json({ ok: true, alreadyGone: true }); return; }
 
     if (result.Item.uploadId) {
       try {
@@ -541,9 +560,14 @@ router.post("/:queueId/preview", async (req, res) => {
       return;
     }
 
+    // Force a download: the stored mimeType is whatever the sender claimed,
+    // so letting S3 serve it inline (text/html, image/svg+xml) would render
+    // attacker-chosen content from the bucket's origin.
     const getCmd = new GetObjectCommand({
       Bucket: BUCKET,
       Key: result.Item.s3Key,
+      ResponseContentDisposition: attachmentDisposition(result.Item.fileName),
+      ResponseContentType: "application/octet-stream",
     });
     const previewUrl = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
 
@@ -582,13 +606,29 @@ router.post("/:queueId/accept", async (req, res) => {
       Bucket: BUCKET,
       Key: result.Item.s3Key,
       ResponseContentDisposition: attachmentDisposition(result.Item.fileName),
+      ResponseContentType: "application/octet-stream",
     });
-    const downloadUrl = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
+    const downloadUrl = await getSignedUrl(s3, getCmd, { expiresIn: ACCEPT_URL_EXPIRY_SEC });
 
-    await db.send(new DeleteCommand({
-      TableName: QUEUE_TABLE,
-      Key: { recipientId: userId, queueId },
-    }));
+    // The S3 object used to be left behind forever once the row was
+    // deleted. It can't be deleted right here: the inbox's Accept button
+    // downloads through the URL above AFTER this returns. So the row is
+    // marked "accepted" (hidden from the inbox, /preview, /accept, vault)
+    // and the hourly cleanup (util/queueCleanup.ts) deletes the object and
+    // the row once that URL has expired. The TTL stays as a backstop.
+    try {
+      await db.send(new UpdateCommand({
+        TableName: QUEUE_TABLE,
+        Key: { recipientId: userId, queueId },
+        UpdateExpression: "SET #status = :accepted, acceptedAt = :now",
+        ConditionExpression: "#status = :pending",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: { ":accepted": "accepted", ":pending": "pending", ":now": Date.now() },
+      }));
+    } catch (e: any) {
+      // Raced with another accept / decline: the URL is still good.
+      if (e?.name !== "ConditionalCheckFailedException") throw e;
+    }
 
     res.json({ downloadUrl, fileName: result.Item.fileName, fileSize: result.Item.fileSize });
   } catch (err) {
@@ -597,7 +637,7 @@ router.post("/:queueId/accept", async (req, res) => {
   }
 });
 
-router.post("/:queueId/save-to-vault", async (req, res) => {
+router.post("/:queueId/save-to-vault", vaultLimit, async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { queueId } = req.params;
@@ -621,31 +661,6 @@ router.post("/:queueId/save-to-vault", async (req, res) => {
     const STORAGE_TABLE = process.env.STORAGE_TABLE || "vorp-storage";
     const storageLimit = STORAGE_LIMIT_BYTES;
 
-    // Page the quota sum: one Query only returns 1 MB of rows.
-    let totalUsed = 0;
-    {
-      let startKey: Record<string, any> | undefined;
-      let pages = 0;
-      do {
-        const page = await db.send(new QueryCommand({
-          TableName: STORAGE_TABLE,
-          KeyConditionExpression: "userId = :uid",
-          ExpressionAttributeValues: { ":uid": userId },
-          ProjectionExpression: "#s",
-          ExpressionAttributeNames: { "#s": "size" },
-          ExclusiveStartKey: startKey,
-        }));
-        totalUsed += (page.Items || []).reduce((sum: number, item: any) => sum + (Number(item.size) || 0), 0);
-        startKey = page.LastEvaluatedKey;
-        pages++;
-      } while (startKey && pages < 20);
-    }
-
-    if (totalUsed + (Number(result.Item.fileSize) || 0) > storageLimit) {
-      res.status(403).json({ error: "Not enough vault storage space" });
-      return;
-    }
-
     const { CopyObjectCommand } = await import("@aws-sdk/client-s3");
     const fileId = (await import("uuid")).v4();
     // Rows created before /send validated names can still carry odd ones:
@@ -655,27 +670,6 @@ router.post("/:queueId/save-to-vault", async (req, res) => {
       || String(result.Item.fileName || "file").replace(/[\u0000-\u001f\u007f\\/]/g, "_").trim().slice(0, 255) || "file";
     const safeNameForKey = displayName.replace(/[\\/]/g, "_").replace(/\.\./g, "_").slice(0, 200);
     const vaultKey = `storage/${userId}/${fileId}/${safeNameForKey}`;
-
-    try {
-      await s3.send(new CopyObjectCommand({
-        Bucket: BUCKET,
-        CopySource: copySource(BUCKET, result.Item.s3Key),
-        Key: vaultKey,
-      }));
-    } catch (e: any) {
-      // S3 source object missing — happens when the multipart upload was
-      // abandoned (status flipped to "pending" without S3 finalization).
-      // Clean the orphan row so the receiver isn't stuck with a ghost item.
-      if (e.name === "NoSuchKey" || e.Code === "NoSuchKey" || e.$metadata?.httpStatusCode === 404) {
-        await db.send(new DeleteCommand({
-          TableName: QUEUE_TABLE,
-          Key: { recipientId: userId, queueId },
-        })).catch(() => {});
-        res.status(410).json({ error: "Source file no longer available" });
-        return;
-      }
-      throw e;
-    }
 
     const storageItem: Record<string, any> = {
       userId,
@@ -688,7 +682,46 @@ router.post("/:queueId/save-to-vault", async (req, res) => {
     };
     // Stored files expire after STORAGE_RETENTION_DAYS (DDB TTL on vorp-storage).
     storageItem.ttl = Math.floor(Date.now() / 1000) + STORAGE_RETENTION_DAYS * 24 * 60 * 60;
-    await db.send(new PutCommand({ TableName: STORAGE_TABLE, Item: storageItem }));
+
+    // Quota check + row write happen together under the per-user quota lock
+    // (two parallel saves used to both pass the read-sum check). The row
+    // goes in before the copy so it holds the space; removed if the copy fails.
+    const quota = await withStorageQuota(userId, async (totalUsed) => {
+      if (totalUsed + storageItem.size > storageLimit) return false;
+      await db.send(new PutCommand({ TableName: STORAGE_TABLE, Item: storageItem }));
+      return true;
+    });
+    if (quota === "busy") {
+      res.status(429).json({ error: "Another save is still starting. Try again in a moment." });
+      return;
+    }
+    if (!quota) {
+      res.status(403).json({ error: "Not enough vault storage space" });
+      return;
+    }
+    const dropStorageRow = () => db.send(new DeleteCommand({ TableName: STORAGE_TABLE, Key: { userId, fileId } })).catch(() => {});
+
+    try {
+      await s3.send(new CopyObjectCommand({
+        Bucket: BUCKET,
+        CopySource: copySource(BUCKET, result.Item.s3Key),
+        Key: vaultKey,
+      }));
+    } catch (e: any) {
+      // S3 source object missing — happens when the multipart upload was
+      // abandoned (status flipped to "pending" without S3 finalization).
+      // Clean the orphan row so the receiver isn't stuck with a ghost item.
+      await dropStorageRow();
+      if (e.name === "NoSuchKey" || e.Code === "NoSuchKey" || e.$metadata?.httpStatusCode === 404) {
+        await db.send(new DeleteCommand({
+          TableName: QUEUE_TABLE,
+          Key: { recipientId: userId, queueId },
+        })).catch(() => {});
+        res.status(410).json({ error: "Source file no longer available" });
+        return;
+      }
+      throw e;
+    }
 
     try {
       await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: result.Item.s3Key }));

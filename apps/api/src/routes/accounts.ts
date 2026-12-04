@@ -5,14 +5,15 @@ import { db, USERS_TABLE, createUser, getUserByEmail, getUserById, updateUsernam
 import { searchUsernamePrefix, PREFIX_LEN } from "../util/usernamePrefix.js";
 import { batchGetAll } from "../util/dynamo.js";
 import { reserveUsername, releaseUsername } from "../util/usernames.js";
-import { enforceRateLimits } from "../middleware/rateLimit.js";
+import { enforceRateLimits, rateLimitPerUser } from "../middleware/rateLimit.js";
+import { runInBackground } from "../util/background.js";
 import { sendEmail, loginOtpEmail, resetOtpEmail, registerOtpEmail } from "../util/email.js";
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { makeS3Client } from "../s3client.js";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { signToken, signRegToken, verifyRegToken, signPendingTotpToken, verifyPendingTotpToken, authMiddleware, getClientIp, logAuthEvent, getJwtSecret, noteTokenVersion, type JWTPayload } from "../auth.js";
+import { signToken, signRegToken, verifyRegToken, signPendingTotpToken, verifyPendingTotpToken, authMiddleware, getClientIp, logAuthEvent, getJwtSecret, noteTokenVersion, emailCodeHash, type JWTPayload } from "../auth.js";
 import { generateSecret, generateURI, verifySync } from "otplib";
-import { setTotpCandidate, enableTotp, disableTotp, setTotpBackupHashes, addPasskeyForUser, setPasskeysForUser } from "../db.js";
+import { setTotpCandidate, enableTotp, disableTotp, addPasskeyForUser, setPasskeysForUser } from "../db.js";
 import {
   generateRegistrationOptions,
   verifyRegistrationResponse,
@@ -171,7 +172,7 @@ router.post("/register", async (req, res) => {
       res.status(401).json({ error: "Invalid verification code." });
       return;
     }
-    const submittedOtpHash = await sha256Hex(String(otp).trim());
+    const submittedOtpHash = await emailCodeHash("register", normalizedEmail, String(otp));
     if (!constantTimeEqual(submittedOtpHash, regPayload.otpHash)) {
       logAuthEvent("register_failed", { ip, reason: "bad_otp" });
       res.status(401).json({ error: "Wrong code. Try again." });
@@ -269,9 +270,11 @@ router.post("/login", async (req, res) => {
 
     // Google / email-code accounts have no password hash; bcrypt against ""
     // throws, which used to surface as a 500 instead of "Invalid credentials".
-    const valid = user.passwordHash
-      ? await bcrypt.compare(String(password), user.passwordHash)
-      : false;
+    // Burn a compare against the dummy hash instead, so a password-less
+    // account isn't measurably faster to reject (account-type timing oracle).
+    let valid = false;
+    if (user.passwordHash) valid = await bcrypt.compare(String(password), user.passwordHash);
+    else await bcrypt.compare(String(password), DUMMY_BCRYPT_HASH).catch(() => false);
     if (!valid) {
       logAuthEvent("login_failed", { ip, reason: "wrong_password", userId: user.userId });
       res.status(401).json({ error: "Invalid credentials" });
@@ -586,7 +589,7 @@ router.post("/set-username", authMiddleware, async (req, res) => {
   }
 });
 
-router.post("/change-password", authMiddleware, async (req, res) => {
+router.post("/change-password", authMiddleware, rateLimitPerUser({ capacity: 10, refillPerSec: 10 / RL_WINDOW, bucket: "change-password" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { currentPassword, newPassword } = req.body;
@@ -602,17 +605,23 @@ router.post("/change-password", authMiddleware, async (req, res) => {
       return;
     }
 
-    // Google-only accounts have no passwordHash, so skip current-password check
-    if (user.passwordHash) {
-      if (!currentPassword) {
-        res.status(400).json({ error: "Current password required" });
-        return;
-      }
-      const valid = await bcrypt.compare(currentPassword, user.passwordHash);
-      if (!valid) {
-        res.status(401).json({ error: "Current password is incorrect" });
-        return;
-      }
+    // Legacy Google / email-code accounts have no passwordHash. Setting a
+    // first password from just a session token would let a stolen token
+    // turn into a permanent login, so those accounts go through the
+    // emailed-code reset flow instead (/otp/request purpose "reset" +
+    // /otp/verify-reset), which proves control of the inbox.
+    if (!user.passwordHash) {
+      res.status(400).json({ error: "This account doesn't have a password yet. Sign out and use \"Forgot password\" to set one with a code we email you." });
+      return;
+    }
+    if (!currentPassword) {
+      res.status(400).json({ error: "Current password required" });
+      return;
+    }
+    const valid = await bcrypt.compare(String(currentPassword), user.passwordHash);
+    if (!valid) {
+      res.status(401).json({ error: "Current password is incorrect" });
+      return;
     }
 
     const newHash = await bcrypt.hash(newPassword, 12);
@@ -662,7 +671,7 @@ router.put("/profile", authMiddleware, async (req, res) => {
   }
 });
 
-router.post("/profile-pic", authMiddleware, async (req, res) => {
+router.post("/profile-pic", authMiddleware, rateLimitPerUser({ capacity: 20, refillPerSec: 20 / 3600, bucket: "profile-pic" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { contentType, size } = req.body || {};
@@ -674,12 +683,13 @@ router.post("/profile-pic", authMiddleware, async (req, res) => {
       res.status(400).json({ error: "Must be a PNG, JPG, WebP or GIF image" });
       return;
     }
-    // Newer apps send the size: sign the upload for exactly that many bytes,
+    // The app sends the size: sign the upload for exactly that many bytes,
     // so nobody can push a huge file into the bucket. (The app uploads a
     // 256x256 PNG, a few hundred KB at most.)
+    // Required: an unbound URL would let anyone push a 5 GB object.
     const MAX_PIC_BYTES = 2 * 1024 * 1024;
     const n = Number(size);
-    if (size !== undefined && (!Number.isInteger(n) || n <= 0 || n > MAX_PIC_BYTES)) {
+    if (!Number.isInteger(n) || n <= 0 || n > MAX_PIC_BYTES) {
       res.status(400).json({ error: "Profile pictures can be up to 2 MB" });
       return;
     }
@@ -689,7 +699,7 @@ router.post("/profile-pic", authMiddleware, async (req, res) => {
       Bucket: BUCKET,
       Key: key,
       ContentType: contentType,
-      ...(size !== undefined ? { ContentLength: n } : {}),
+      ContentLength: n,
     }), { expiresIn: 300 });
 
     const getUrl = await getSignedUrl(s3, new GetObjectCommand({
@@ -1012,7 +1022,7 @@ router.post("/otp/request", async (req, res) => {
         return;
       }
       const code = generateOtp();
-      const codeHash = await sha256Hex(code);
+      const codeHash = await emailCodeHash("register", normalizedEmail, code);
       const regToken = signRegToken({ email: normalizedEmail, otpHash: codeHash });
       const tpl = registerOtpEmail(normalizedEmail, code);
       await sendEmail({ to: normalizedEmail, subject: tpl.subject, html: tpl.html, text: tpl.text });
@@ -1020,31 +1030,30 @@ router.post("/otp/request", async (req, res) => {
       return;
     }
 
+    // Resend cooldown, keyed on the address itself and applied BEFORE the
+    // account lookup, so known and unknown emails hit it identically (the
+    // old per-account check only ever 429'd for real accounts, which made
+    // it an existence oracle).
+    if (!(await enforceRateLimits(res, [
+      { bucket: "otp-request-cooldown", id: normalizedEmail, limit: 1, windowSec: Math.ceil(OTP_REQUEST_COOLDOWN_MS / 1000) },
+    ], "Please wait a minute before requesting another code."))) {
+      return;
+    }
+
     const user = await getUserByEmail(trimmedEmail);
     // Always return ok=true regardless of whether the email matches a
-    // real account, so this isn't a user-existence oracle. Skip the
-    // send + DB write when there's no user, but the response shape is
-    // the same as the happy path.
-    if (!user) {
-      res.json({ ok: true });
-      return;
+    // real account, so this isn't a user-existence oracle. The code write
+    // + email send run after the response (runInBackground), so a real
+    // account doesn't answer measurably slower than a missing one.
+    if (user) {
+      runInBackground(req, (async () => {
+        const code = generateOtp();
+        const codeHash = await sha256Hex(code);
+        await storeOtp(user.userId, codeHash, purpose, Date.now());
+        const tpl = purpose === "login" ? loginOtpEmail(normalizedEmail, code) : resetOtpEmail(normalizedEmail, code);
+        await sendEmail({ to: normalizedEmail, subject: tpl.subject, html: tpl.html, text: tpl.text });
+      })());
     }
-
-    // Resend cooldown: prevent rapid-fire requests on the same account.
-    const st = await readOtpState(user.userId);
-    const lastRequested = Number(st?.otpRequestedAt) || 0;
-    if (lastRequested > 0 && Date.now() - lastRequested < OTP_REQUEST_COOLDOWN_MS) {
-      const waitS = Math.ceil((OTP_REQUEST_COOLDOWN_MS - (Date.now() - lastRequested)) / 1000);
-      res.status(429).json({ error: `Please wait ${waitS}s before requesting another code.` });
-      return;
-    }
-
-    const code = generateOtp();
-    const codeHash = await sha256Hex(code);
-    await storeOtp(user.userId, codeHash, purpose, Date.now());
-
-    const tpl = purpose === "login" ? loginOtpEmail(normalizedEmail, code) : resetOtpEmail(normalizedEmail, code);
-    await sendEmail({ to: normalizedEmail, subject: tpl.subject, html: tpl.html, text: tpl.text });
 
     res.json({ ok: true });
   } catch (err) {
@@ -1161,7 +1170,11 @@ router.post("/2fa/enroll", authMiddleware, async (req, res) => {
   }
 });
 
-router.post("/2fa/confirm", authMiddleware, async (req, res) => {
+// Per-user cap for the signed-in 2FA routes, on top of the shared TOTP
+// attempt reservation (reserveTotpAttempt) each of them takes.
+const twoFaUserLimit = rateLimitPerUser({ capacity: 10, refillPerSec: 10 / RL_WINDOW, bucket: "2fa-user" });
+
+router.post("/2fa/confirm", authMiddleware, twoFaUserLimit, async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { code } = req.body || {};
@@ -1178,11 +1191,16 @@ router.post("/2fa/confirm", authMiddleware, async (req, res) => {
       res.status(409).json({ error: "2FA is already enabled" });
       return;
     }
+    if (!(await reserveTotpAttempt(userId))) {
+      res.status(429).json({ error: "Too many wrong codes. Wait 15 minutes and try again." });
+      return;
+    }
     const valid = verifySync({ strategy: "totp", token: code.trim(), secret: (user as any).totpSecret, epochTolerance: 1 }).valid;
     if (!valid) {
       res.status(401).json({ error: "Wrong code. Check your authenticator and try again." });
       return;
     }
+    await clearTotpAttempts(userId).catch(e => console.warn("[2fa] clear attempts failed:", e));
     // Generate backup codes, store hashes (constant-time compare later).
     const codes = Array.from({ length: 10 }, () => generateBackupCode());
     const hashes = await Promise.all(codes.map(sha256Hex));
@@ -1197,7 +1215,7 @@ router.post("/2fa/confirm", authMiddleware, async (req, res) => {
   }
 });
 
-router.post("/2fa/disable", authMiddleware, async (req, res) => {
+router.post("/2fa/disable", authMiddleware, twoFaUserLimit, async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { code } = req.body || {};
@@ -1208,6 +1226,12 @@ router.post("/2fa/disable", authMiddleware, async (req, res) => {
     const user = await getUserById(userId);
     if (!user || !(user as any).totpEnabled || !(user as any).totpSecret) {
       res.status(400).json({ error: "2FA is not enabled" });
+      return;
+    }
+    // Same attempt cap as sign-in: without it a stolen session could just
+    // walk the 6-digit space to turn 2FA off.
+    if (!(await reserveTotpAttempt(userId))) {
+      res.status(429).json({ error: "Too many wrong codes. Wait 15 minutes and try again." });
       return;
     }
     // Accept either a live TOTP code or one of the unused backup codes.
@@ -1225,6 +1249,7 @@ router.post("/2fa/disable", authMiddleware, async (req, res) => {
       res.status(401).json({ error: "Wrong code" });
       return;
     }
+    await clearTotpAttempts(userId).catch(e => console.warn("[2fa] clear attempts failed:", e));
     await disableTotp(userId);
     const token = wantsRotation(req) ? await rotateSession(user) : undefined;
     res.json({ ok: true, ...(token ? { token } : {}) });
@@ -1272,6 +1297,26 @@ async function reserveTotpAttempt(userId: string): Promise<boolean> {
     if (e?.name !== "ConditionalCheckFailedException") throw e;
   }
   return false; // window open and already at the cap
+}
+
+/** Remove one backup code, conditional on it still sitting at that index,
+ *  so two parallel sign-ins can't both spend the same code. False if
+ *  another request consumed it (or the list changed) first. */
+async function consumeBackupCode(userId: string, idx: number, codeHash: string): Promise<boolean> {
+  const { UpdateCommand } = await import("@aws-sdk/lib-dynamodb");
+  try {
+    await db.send(new UpdateCommand({
+      TableName: USERS_TABLE,
+      Key: { userId },
+      UpdateExpression: `REMOVE totpBackupHashes[${idx}]`,
+      ConditionExpression: `totpBackupHashes[${idx}] = :h`,
+      ExpressionAttributeValues: { ":h": codeHash },
+    }));
+    return true;
+  } catch (e: any) {
+    if (e?.name === "ConditionalCheckFailedException") return false;
+    throw e;
+  }
 }
 
 async function clearTotpAttempts(userId: string): Promise<void> {
@@ -1328,12 +1373,7 @@ router.post("/2fa/verify-login", async (req, res) => {
       const codeHash = await sha256Hex(formatted);
       const stored: string[] = (user as any).totpBackupHashes || [];
       const matchIdx = stored.findIndex(h => constantTimeEqual(h, codeHash));
-      if (matchIdx >= 0) {
-        const next = stored.slice();
-        next.splice(matchIdx, 1);
-        await setTotpBackupHashes(payload.userId, next);
-        usedBackup = true;
-      }
+      if (matchIdx >= 0) usedBackup = await consumeBackupCode(payload.userId, matchIdx, codeHash);
     }
     if (!liveOk && !usedBackup) {
       res.status(401).json({ error: "Wrong code. Try again." });

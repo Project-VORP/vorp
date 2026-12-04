@@ -134,20 +134,13 @@ jobs:
         shell: pwsh
         run: Get-ChildItem -Recurse artifacts | Select-Object FullName
 
-      - name: Copy Windows installer to public/
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem "artifacts/windows-artifacts" -Filter "*.exe" -Recurse | Where-Object { $_.Name -notlike "*.sig" } | Select-Object -First 1
-          Copy-Item $exe.FullName "apps/desktop/public/VORP_x64-setup.exe" -Force
-          Write-Host "Copied: $($exe.Name)"
-
-      - name: Deploy website (projectvorp.com)
-        run: node deploy.mjs
-
       - name: Create GitHub Release + update latest.json
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          # Passed through env, never spliced into the script, so the notes
+          # text can't inject PowerShell.
+          RELEASE_NOTES: ${{ github.event.inputs.notes }}
         run: |
-          $notes = if ("${{ github.event.inputs.notes }}" -ne "") { "${{ github.event.inputs.notes }}" } else { "Bug fixes and improvements" }
+          $notes = if ($env:RELEASE_NOTES) { $env:RELEASE_NOTES } else { "Bug fixes and improvements" }
           powershell -ExecutionPolicy Bypass -File apps/desktop/release.ps1 -Notes $notes

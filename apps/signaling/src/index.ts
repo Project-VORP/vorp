@@ -103,7 +103,8 @@ async function verifySessionJwt(token: string, secret: string): Promise<SessionC
     );
     if (!ok) return null;
     const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[1])));
-    if (typeof payload?.exp === "number" && payload.exp * 1000 < Date.now()) return null;
+    // The API always signs sessions with an expiry (7d); one without is not ours.
+    if (typeof payload?.exp !== "number" || payload.exp * 1000 < Date.now()) return null;
     if (typeof payload?.nbf === "number" && payload.nbf * 1000 > Date.now() + 60_000) return null;
     // Purpose-scoped tokens (2fa-pending, register, contact…) aren't sessions.
     if (payload?.purpose) return null;
@@ -279,10 +280,63 @@ const REL_CACHE_MAX         = 2_000;           // offline users' relations kept 
 const DEFAULT_MAX_CONN_PER_IP = 32;
 const API_TIMEOUT_MS        = 5_000;
 const MAX_HASH_LEN          = 256;
+/** Pending invites one sender may hold on a shard. Past it their own oldest
+ *  goes, so a flood can only push out the flooder's invites. */
+const MAX_INVITES_PER_SENDER = 64;
+
+// Frame + field limits. Checked before (frame) or right after (fields)
+// JSON.parse. The small-file fast path is the biggest legit frame: the app
+// caps it at 700 KiB raw → ~956k chars of base64 plus a few hundred bytes
+// of fields; Cloudflare itself refuses frames over 1 MiB.
+const MAX_FRAME_BYTES       = 1_040_000;
+const MAX_SMALL_FILE_B64    = 1_000_000;
+const MAX_BUFFERED_BYTES_PER_SOCKET = 8 * 1024 * 1024;
+/** Frames at or under this size are charged after parsing (so pings stay
+ *  free); bigger ones are charged by size before parsing. */
+const TINY_FRAME            = 64;
+/** One rate-limit token per this many bytes (plus one), so a 1 MB frame
+ *  costs ~32 small messages. */
+const FRAME_TOKEN_BYTES     = 32 * 1024;
+const MAX_NAME_LEN          = 1024;            // fileName / folderName
+const MAX_MIME_LEN          = 256;
+const MAX_SDP_JSON          = 64 * 1024;
+const MAX_CANDIDATE_JSON    = 4 * 1024;
+const MAX_HASH_LIST         = 20_000;          // more than fit in one 1 MiB frame anyway
+const MAX_REASON_LEN        = 500;
 
 function isId(x: unknown): x is string {
   return typeof x === "string" && x.length > 0 && x.length <= MAX_ID_LEN;
 }
+
+/** Optional string field: absent, or a string no longer than `max`. */
+function optStr(x: unknown, max: number): boolean {
+  return x === undefined || x === null || (typeof x === "string" && x.length <= max);
+}
+
+/** Optional size/count field: absent, or a finite non-negative number. */
+function optNum(x: unknown): boolean {
+  return x === undefined || x === null || (typeof x === "number" && Number.isFinite(x) && x >= 0);
+}
+
+function hashList(x: unknown): x is string[] {
+  return Array.isArray(x) && x.length <= MAX_HASH_LIST &&
+    x.every(h => typeof h === "string" && h.length <= MAX_HASH_LEN);
+}
+
+function boolList(x: unknown): x is boolean[] {
+  return Array.isArray(x) && x.length <= MAX_HASH_LIST && x.every(b => typeof b === "boolean");
+}
+
+/** JSON size of a client-supplied value, or Infinity if it can't be encoded. */
+function jsonLen(x: unknown): number {
+  try { return JSON.stringify(x)?.length ?? 0; } catch { return Infinity; }
+}
+
+function frameLen(m: string | ArrayBuffer): number {
+  return typeof m === "string" ? m.length : m.byteLength;
+}
+
+let warnedNoSecret = false;
 
 function strIds(x: unknown): string[] {
   return Array.isArray(x) ? x.filter(isId).slice(0, MAX_REL_IDS) : [];
@@ -334,6 +388,8 @@ export class SignalingServer {
   /** roomId → who offered it to whom (from flow-request / warm-up). Lives
    *  on the offering user's shard, like the room. */
   private invites = new Map<string, { from: string; to: string; at: number }>();
+  /** sender → how many of `invites` are theirs (MAX_INVITES_PER_SENDER). */
+  private inviteCount = new Map<string, number>();
   /** roomId → who offered it to one of OUR users, so a join can be sent to
    *  the creator's shard. Lost on hibernation (then shards are asked). */
   private roomHints = new Map<string, { creator: string; at: number }>();
@@ -345,9 +401,9 @@ export class SignalingServer {
   private presenceChain = new Map<string, Promise<void>>();
 
   private flowRateLimit = new Map<string, { count: number; resetAt: number }>();
-  private msgBuckets = new Buckets(600, 100);     // per verified user / per IP
+  private msgBuckets = new Buckets(600, 50);      // per verified user / per IP; big frames cost more
   private regBuckets = new Buckets(20, 0.5);      // register attempts per IP
-  private chains = new Map<WebSocket, { p: Promise<void>; depth: number }>();
+  private chains = new Map<WebSocket, { p: Promise<void>; depth: number; bytes: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -514,7 +570,7 @@ export class SignalingServer {
       case "room-join": return this.hostJoin(req.roomId, req.from, req.joinerOk);
       case "room-signal": {
         const room = this.rooms.get(req.roomId);
-        if (room && room.remoteReceiver === req.from && room.sender) this.send(room.sender, req.out);
+        if (room && room.remoteReceiver === req.from && room.sender) this.send(room.sender, { ...req.out, fromUserId: req.from, roomId: req.roomId });
         return { ok: true };
       }
       case "room-leave": {
@@ -622,6 +678,9 @@ export class SignalingServer {
     if (!isId(to) || from === to) return "not-friends";
     let rf = this.rel.get(from);
     if (!rf) return "not-friends";
+    // Strict mode never has unverified senders; if one slipped through
+    // (e.g. a record from compat mode), it reaches nobody.
+    if (this.requireAuth && !rf.verified) return "not-friends";
     if (rf.blocks.has(to)) return "blocked";
     if (rf.verified && !rf.friends.has(to)) {
       if (await this.refreshRel(from)) rf = this.rel.get(from)!;
@@ -640,6 +699,7 @@ export class SignalingServer {
    */
   private async recipientReach(from: string, fromVerified: boolean, to: string): Promise<Reach> {
     if (!isId(from) || !isId(to) || from === to) return "not-friends";
+    if (this.requireAuth && !fromVerified) return "not-friends";
     const toOnline = this.users.has(to);
     let rt = toOnline ? (this.rel.get(to) ?? null) : await this.getRel(to);
     if (rt?.blocks.has(from)) return "blocked";
@@ -669,7 +729,7 @@ export class SignalingServer {
     if (!this.users.has(r.to) && !r.queue) return "offline";
     const reach = await this.recipientReach(r.from, r.fromVerified === true, r.to);
     if (reach !== "ok") return reach;
-    if (r.invite?.decline) this.invites.delete(r.invite.roomId);
+    if (r.invite?.decline) this.dropInvite(r.invite.roomId);
     const ws = this.users.get(r.to);
     if (ws) {
       this.noteRoomHint(r.payload, r.from);
@@ -877,7 +937,7 @@ export class SignalingServer {
     const now = Date.now();
     this.lastHousekeep = now;
     for (const [k, v] of this.flowRateLimit) if (now > v.resetAt) this.flowRateLimit.delete(k);
-    for (const [k, v] of this.invites) if (now - v.at > INVITE_TTL_MS) this.invites.delete(k);
+    for (const [k, v] of this.invites) if (now - v.at > INVITE_TTL_MS) this.dropInvite(k);
     for (const [k, v] of this.roomHints) if (now - v.at > INVITE_TTL_MS) this.roomHints.delete(k);
     for (const [k, t] of this.relRefreshedAt) if (now - t > REL_REFRESH_MIN_MS) this.relRefreshedAt.delete(k);
     this.msgBuckets.prune();
@@ -984,26 +1044,47 @@ export class SignalingServer {
    * dropped as "Not registered".
    */
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    const att = this.state.get(ws);
+    if (!att) return;
+    // Size checks and flood control happen here, before the frame is
+    // queued or parsed, so big frames can't pile up behind a slow handler.
+    const size = frameLen(message);
+    if (size > MAX_FRAME_BYTES) {
+      this.send(ws, { type: "error", message: "Message too large" });
+      return;
+    }
     let entry = this.chains.get(ws);
-    if (entry && entry.depth >= MAX_BUFFERED_PER_SOCKET) {
+    if (entry && (entry.depth >= MAX_BUFFERED_PER_SOCKET || entry.bytes + size > MAX_BUFFERED_BYTES_PER_SOCKET)) {
       this.send(ws, { type: "error", message: "Too many messages" });
       return;
     }
-    if (!entry) { entry = { p: Promise.resolve(), depth: 0 }; this.chains.set(ws, entry); }
+    // Tiny frames (pings) are charged after parsing; everything else by size now.
+    if (size > TINY_FRAME && !this.msgBuckets.take(this.bucketKey(att), 1 + Math.floor(size / FRAME_TOKEN_BYTES))) {
+      this.send(ws, { type: "error", message: "rate-limited" });
+      return;
+    }
+    if (!entry) { entry = { p: Promise.resolve(), depth: 0, bytes: 0 }; this.chains.set(ws, entry); }
     const e = entry;
     e.depth++;
+    e.bytes += size;
     const run = e.p
-      .then(() => this.handleMessage(ws, message))
+      .then(() => this.handleMessage(ws, message, size))
       .catch(err => { console.error("signaling handler error", err); })
       .finally(() => {
         e.depth--;
+        e.bytes -= size;
         if (e.depth === 0 && this.chains.get(ws) === e) this.chains.delete(ws);
       });
     e.p = run;
     return run;
   }
 
-  private async handleMessage(ws: WebSocket, message: string | ArrayBuffer) {
+  /** Flood-control key: per verified user, or per IP before / without auth. */
+  private bucketKey(att: WsAttachment): string {
+    return att.userId && att.verified ? `u:${att.userId}` : `ip:${att.ip}`;
+  }
+
+  private async handleMessage(ws: WebSocket, message: string | ArrayBuffer, size: number) {
     const att0 = this.state.get(ws);
     if (!att0) return; // socket closed while this message waited
     if (Date.now() - this.lastHousekeep > 60_000) this.housekeep();
@@ -1019,9 +1100,8 @@ export class SignalingServer {
       return;
     }
 
-    // Flood control: per verified user (or per IP before / without auth).
-    const bucketKey = att0.userId && att0.verified ? `u:${att0.userId}` : `ip:${att0.ip}`;
-    if (msg.type !== "ping" && !this.msgBuckets.take(bucketKey)) {
+    // Flood control for tiny frames (bigger ones were charged on arrival).
+    if (size <= TINY_FRAME && msg.type !== "ping" && !this.msgBuckets.take(this.bucketKey(att0))) {
       this.send(ws, { type: "error", message: "rate-limited" });
       return;
     }
@@ -1032,7 +1112,7 @@ export class SignalingServer {
 
     const att = att0;
     const me = att.userId;
-    if (!me) { this.send(ws, { type: "error", message: "Not registered" }); return; }
+    if (!me || (this.requireAuth && !att.verified)) { this.send(ws, { type: "error", message: "Not registered" }); return; }
     const name = att.username;
 
     switch (msg.type) {
@@ -1056,6 +1136,12 @@ export class SignalingServer {
         const { toUserId, roomId, fileName, fileSize, mimeType, queueId,
                 folderId, folderName, folderCount, folderBytes, folderIndex } = msg;
         if (!isId(toUserId) || !isId(roomId)) { this.send(ws, { type: "error", message: "toUserId and roomId required" }); return; }
+        if (!optStr(fileName, MAX_NAME_LEN) || !optStr(mimeType, MAX_MIME_LEN) || !optStr(queueId, MAX_NAME_LEN) ||
+            !optStr(folderId, MAX_NAME_LEN) || !optStr(folderName, MAX_NAME_LEN) ||
+            !optNum(fileSize) || !optNum(folderCount) || !optNum(folderBytes) || !optNum(folderIndex)) {
+          this.send(ws, { type: "flow-error", reason: "invalid", roomId, message: "Invalid request." });
+          return;
+        }
         if (!this.checkRateLimit(me)) { this.send(ws, { type: "flow-error", reason: "rate-limited", roomId, message: "Too many requests." }); return; }
         const reach = await this.senderReach(me, toUserId);
         if (reach !== "ok") { this.send(ws, { type: "flow-error", reason: reach, roomId, message: "User unavailable" }); return; }
@@ -1112,7 +1198,7 @@ export class SignalingServer {
 
       case "queue-incoming-notify": {
         const { toUserId, fileName, fileSize } = msg;
-        if (!isId(toUserId) || !fileName) return;
+        if (!isId(toUserId) || !fileName || !optStr(fileName, MAX_NAME_LEN) || !optNum(fileSize)) return;
         if (!this.checkRateLimit(me)) return;
         await this.relay(me, toUserId, { type: "queue-incoming-notify", fromUserId: me, fromUsername: name, fileName, fileSize: fileSize ?? 0 });
         break;
@@ -1125,8 +1211,12 @@ export class SignalingServer {
           return;
         }
         if (!this.checkRateLimit(me)) { this.send(ws, { type: "small-file-failed", msgId, reason: "rate-limited" }); return; }
-        if (typeof dataB64 !== "string" || dataB64.length > 1_000_000) {
+        if (typeof dataB64 !== "string" || dataB64.length > MAX_SMALL_FILE_B64) {
           this.send(ws, { type: "small-file-failed", msgId, reason: "too-large" });
+          return;
+        }
+        if (!optStr(fileName, MAX_NAME_LEN) || !optStr(mimeType, MAX_MIME_LEN) || !optNum(fileSize)) {
+          this.send(ws, { type: "small-file-failed", msgId, reason: "invalid" });
           return;
         }
         const payload = { type: "small-file-incoming", msgId, fromUserId: me, fromUsername: name, fileName, fileSize, mimeType, dataB64 };
@@ -1141,7 +1231,7 @@ export class SignalingServer {
       // ─── P2P-direct prestage protocol (pure relay between friends) ───
       case "prestage-chunk-query": {
         const { toUserId, queryId, fileName, fileSize, chunkHashes } = msg;
-        if (!isId(toUserId) || !queryId || !Array.isArray(chunkHashes)) return;
+        if (!isId(toUserId) || !isId(queryId) || !hashList(chunkHashes) || !optStr(fileName, MAX_NAME_LEN) || !optNum(fileSize)) return;
         if (!this.checkRateLimit(me)) return;
         await this.relay(me, toUserId, { type: "prestage-chunk-query", queryId, fromUserId: me, fromUsername: name, fileName, fileSize, chunkHashes });
         break;
@@ -1149,7 +1239,7 @@ export class SignalingServer {
 
       case "prestage-chunks-needed": {
         const { toUserId, queryId, missing } = msg;
-        if (!isId(toUserId) || !queryId || !Array.isArray(missing)) return;
+        if (!isId(toUserId) || !isId(queryId) || !hashList(missing)) return;
         await this.relay(me, toUserId, { type: "prestage-chunks-needed", queryId, fromUserId: me, missing });
         break;
       }
@@ -1158,6 +1248,13 @@ export class SignalingServer {
         const { toUserId, releaseId, manifest, fileName, fileSize, mimeType } = msg;
         if (!isId(toUserId) || !isId(releaseId) || !manifest || !fileName) {
           this.send(ws, { type: "error", message: "prestage-p2p-release: missing fields" });
+          return;
+        }
+        if (typeof manifest !== "object" || Array.isArray(manifest) ||
+            (manifest.chunks !== undefined && (!Array.isArray(manifest.chunks) || manifest.chunks.length > MAX_HASH_LIST)) ||
+            !optStr(manifest.fileName, MAX_NAME_LEN) ||
+            !optStr(fileName, MAX_NAME_LEN) || !optStr(mimeType, MAX_MIME_LEN) || !optNum(fileSize)) {
+          this.send(ws, { type: "prestage-p2p-release-failed", releaseId, reason: "invalid" });
           return;
         }
         if (!this.checkRateLimit(me)) { this.send(ws, { type: "prestage-p2p-release-failed", releaseId, reason: "rate-limited" }); return; }
@@ -1176,7 +1273,7 @@ export class SignalingServer {
         const { toUserId, hash, ok, error } = msg;
         if (!isId(toUserId) || typeof hash !== "string" || !hash || hash.length > MAX_HASH_LEN) return;
         const payload: Record<string, unknown> = { type: "prestage-ack", fromUserId: me, fromUsername: name, hash, ok: ok === true };
-        if (typeof error === "string" && error) payload.error = error.slice(0, 500);
+        if (typeof error === "string" && error) payload.error = error.slice(0, MAX_REASON_LEN);
         await this.relay(me, toUserId, payload);
         break;
       }
@@ -1184,7 +1281,7 @@ export class SignalingServer {
       // ─── Peer mesh discovery (pure relay between friends) ───
       case "mesh-chunk-query": {
         const { toUserId, queryId, hashes } = msg;
-        if (!isId(toUserId) || !queryId || !Array.isArray(hashes)) return;
+        if (!isId(toUserId) || !isId(queryId) || !hashList(hashes)) return;
         if (!this.checkRateLimit(me)) return;
         await this.relay(me, toUserId, { type: "mesh-chunk-query", queryId, fromUserId: me, fromUsername: name, hashes });
         break;
@@ -1192,14 +1289,14 @@ export class SignalingServer {
 
       case "mesh-chunk-have": {
         const { toUserId, queryId, present } = msg;
-        if (!isId(toUserId) || !queryId || !Array.isArray(present)) return;
+        if (!isId(toUserId) || !isId(queryId) || !boolList(present)) return;
         await this.relay(me, toUserId, { type: "mesh-chunk-have", queryId, fromUserId: me, present });
         break;
       }
 
       case "mesh-chunk-request": {
         const { toUserId, hashes } = msg;
-        if (!isId(toUserId) || !Array.isArray(hashes)) return;
+        if (!isId(toUserId) || !hashList(hashes)) return;
         if (!this.checkRateLimit(me)) return;
         await this.relay(me, toUserId, { type: "mesh-chunk-request", fromUserId: me, fromUsername: name, hashes });
         break;
@@ -1224,7 +1321,7 @@ export class SignalingServer {
         const { toUserId, roomId } = msg;
         if (!isId(toUserId) || !isId(roomId)) return;
         const inv = this.invites.get(roomId);
-        if (inv && inv.from === me) this.invites.delete(roomId);
+        if (inv && inv.from === me) this.dropInvite(roomId);
         // Withdrawing your own queued request needs no friendship; telling
         // them about it does.
         const senderOk = (await this.senderReach(me, toUserId)) === "ok";
@@ -1311,11 +1408,16 @@ export class SignalingServer {
       case "answer":
       case "ice-candidate": {
         if (!att.currentRoom) { this.send(ws, { type: "error", message: "Not in a room" }); return; }
-        // Forward only the WebRTC fields — nothing a client could use to
-        // pose as someone else.
+        if (msg.sdp !== undefined && jsonLen(msg.sdp) > MAX_SDP_JSON) return;
+        if (msg.candidate !== undefined && jsonLen(msg.candidate) > MAX_CANDIDATE_JSON) return;
+        // Forward only the WebRTC fields, stamped with the verified sender
+        // and the room (clients drop mismatches; any client-sent values of
+        // these two are ignored).
         const out: Record<string, unknown> = { type: msg.type };
         if (msg.sdp !== undefined) out.sdp = msg.sdp;
         if (msg.candidate !== undefined) out.candidate = msg.candidate;
+        out.fromUserId = me;
+        out.roomId = att.currentRoom;
         if (att.roomRole === "receiver" && att.roomHost !== null) {
           await this.call(att.roomHost, { op: "room-signal", roomId: att.currentRoom, from: me, out });
           return;
@@ -1337,6 +1439,27 @@ export class SignalingServer {
     }
   }
 
+  /** All invite writes go through these two, so per-sender counts stay right. */
+  private putInvite(roomId: string, rec: { from: string; to: string; at: number }) {
+    const old = this.invites.get(roomId);
+    if (old) this.dropInvite(roomId);
+    this.invites.set(roomId, rec);
+    this.inviteCount.set(rec.from, (this.inviteCount.get(rec.from) || 0) + 1);
+  }
+
+  private dropInvite(roomId: string) {
+    const old = this.invites.get(roomId);
+    if (!old) return;
+    this.invites.delete(roomId);
+    const n = (this.inviteCount.get(old.from) || 1) - 1;
+    if (n <= 0) this.inviteCount.delete(old.from); else this.inviteCount.set(old.from, n);
+  }
+
+  /** Map order is insertion order, so the first match is the oldest. */
+  private dropOldestInviteOf(sender: string) {
+    for (const [k, v] of this.invites) if (v.from === sender) { this.dropInvite(k); return; }
+  }
+
   /** Remember that `from` offered `roomId` to `to`. Returns an undo (for
    *  when the recipient's shard refuses), or null if the room belongs to
    *  someone else. */
@@ -1345,16 +1468,24 @@ export class SignalingServer {
     if (room && room.creatorId !== from) return null;
     const prev = this.invites.get(roomId);
     if (prev && prev.from !== from) return null;
-    if (this.invites.size >= MAX_INVITES && !prev) {
-      const now = Date.now();
-      for (const [k, v] of this.invites) if (now - v.at > INVITE_TTL_MS) this.invites.delete(k);
+    if (!prev) {
+      // Over the per-sender cap: their own oldest invite makes room, so a
+      // flood never pushes out anyone else's. (A lost invite record only
+      // falls back to the friend check, like after hibernation.)
+      if ((this.inviteCount.get(from) || 0) >= MAX_INVITES_PER_SENDER) this.dropOldestInviteOf(from);
       if (this.invites.size >= MAX_INVITES) {
-        const first = this.invites.keys().next().value;
-        if (first !== undefined) this.invites.delete(first);
+        const now = Date.now();
+        for (const [k, v] of this.invites) if (now - v.at > INVITE_TTL_MS) this.dropInvite(k);
+      }
+      if (this.invites.size >= MAX_INVITES) {
+        // Still full (many senders at their cap): take from the biggest.
+        let top: string | null = null, n = 0;
+        for (const [s, c] of this.inviteCount) if (c > n) { top = s; n = c; }
+        if (top) this.dropOldestInviteOf(top);
       }
     }
     const rec = { from, to, at: Date.now() };
-    this.invites.set(roomId, rec);
+    this.putInvite(roomId, rec);
     const prevInvitee = room ? room.invitedUserId : null;
     const setInvitee = (v: string | null) => {
       if (!room || this.rooms.get(roomId) !== room) return;
@@ -1365,7 +1496,7 @@ export class SignalingServer {
     if (room && room.sender) setInvitee(to);
     return () => {
       if (this.invites.get(roomId) !== rec) return;
-      if (prev) this.invites.set(roomId, prev); else this.invites.delete(roomId);
+      if (prev) this.putInvite(roomId, prev); else this.dropInvite(roomId);
       if (room && room.invitedUserId === to) setInvitee(prevInvitee);
     };
   }
@@ -1452,6 +1583,20 @@ export class SignalingServer {
     const claimedId: string | null = isId(msg.userId) ? msg.userId : null;
     const expired = () => this.send(ws, { type: "error", message: "Sign-in expired. Please sign in again." });
 
+    // Strict mode without the signing secret is a deploy mistake: fail
+    // closed (and say so once) rather than fall back to weaker checks.
+    // "Temporarily unavailable" + 4013 makes clients retry with backoff
+    // instead of signing the user out.
+    if (this.requireAuth && !this.jwtSecret) {
+      if (!warnedNoSecret) {
+        warnedNoSecret = true;
+        console.error("signaling: SIGNAL_REQUIRE_AUTH=1 but JWT_SECRET is not set; refusing every register until it is");
+      }
+      this.send(ws, { type: "error", message: "Signaling is temporarily unavailable." });
+      try { ws.close(4013, "try again later"); } catch {}
+      return;
+    }
+
     let userId: string;
     let username: string;
     let verified = false;
@@ -1515,6 +1660,9 @@ export class SignalingServer {
     // connection's ?uid= hint (or the first frame), and a socket whose
     // verified identity belongs elsewhere is turned away.
     if (this.k > 1 && this.homeOf(userId) !== this.shard) { this.wrongShard(ws); return; }
+
+    // Belt and braces: in strict mode nothing below may run unverified.
+    if (this.requireAuth && !verified) { expired(); return; }
 
     if (!verified) {
       // Compat mode (SIGNAL_REQUIRE_AUTH unset): an account that has ever
@@ -1633,6 +1781,8 @@ function withCors(resp: Response): Response {
  *  used to pick the shard, which verifies it). */
 function routingUserId(data: unknown): string | null {
   try {
+    // A register frame is small (its friend list is at most ~MAX_REL_IDS ids).
+    if (frameLen(data as string | ArrayBuffer) > MAX_REL_IDS * (MAX_ID_LEN + 3) + 16_384) return null;
     const text = typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer);
     const msg = JSON.parse(text);
     if (!msg || msg.type !== "register") return null;
@@ -1665,6 +1815,7 @@ function bridgeLegacy(request: Request, env: Env, k: number): Response {
   let opening = false;
   let closed = false;
   const buf: (string | ArrayBuffer)[] = [];
+  let bufBytes = 0;
   const closeBoth = (code?: number, reason = "") => {
     if (closed) return;
     closed = true;
@@ -1674,7 +1825,9 @@ function bridgeLegacy(request: Request, env: Env, k: number): Response {
   server.addEventListener("message", (ev: MessageEvent) => {
     if (closed) return;
     if (upstream) { try { upstream.send(ev.data as string | ArrayBuffer); } catch {} return; }
-    if (buf.length >= 64) { closeBoth(1008, "too many messages"); return; }
+    const size = frameLen(ev.data as string | ArrayBuffer);
+    if (buf.length >= 64 || bufBytes + size > MAX_BUFFERED_BYTES_PER_SOCKET) { closeBoth(1008, "too many messages"); return; }
+    bufBytes += size;
     buf.push(ev.data as string | ArrayBuffer);
     if (opening) return;
     const uid = routingUserId(ev.data);

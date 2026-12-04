@@ -38,6 +38,7 @@ import { cleanFileName, BAD_FILE_NAME_ERROR } from "../util/fileName.js";
 import { errorMessage } from "../util/errors.js";
 import { getUserSummaries } from "../util/users.js";
 import { RELAY_MAX_BYTES, RELAY_LIMIT_LABEL } from "../limits.js";
+import { rateLimitPerUser } from "../middleware/rateLimit.js";
 
 const router: ReturnType<typeof Router> = Router();
 router.use(authMiddleware);
@@ -58,7 +59,7 @@ function isHexLike(s: unknown): s is string {
   return typeof s === "string" && /^[0-9a-fA-F]{16,128}$/.test(s);
 }
 
-router.post("/presign", async (req, res) => {
+router.post("/presign", rateLimitPerUser({ capacity: 60, refillPerSec: 0.4, bucket: "prewarm-presign" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { size, sha256 } = req.body || {};
@@ -100,7 +101,7 @@ router.post("/presign", async (req, res) => {
   }
 });
 
-router.post("/release", async (req, res) => {
+router.post("/release", rateLimitPerUser({ capacity: 60, refillPerSec: 0.4, bucket: "prewarm-release" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const {
@@ -134,9 +135,14 @@ router.post("/release", async (req, res) => {
     const cleanName = cleanFileName(fileName);
     if (!cleanName) { res.status(400).json({ error: BAD_FILE_NAME_ERROR }); return; }
 
-    // Same rule as /queue/send: this lands a file in the recipient's inbox
-    // (auto-downloaded), so only accepted friends, and never across a block.
-    if (recipientId !== userId) {
+    // Same rules as /queue/send: never to yourself (that skipped the friend
+    // check), and since this lands a file in the recipient's inbox
+    // (auto-downloaded), only accepted friends, never across a block.
+    if (recipientId === userId) {
+      res.status(400).json({ error: "You can't send a file to yourself." });
+      return;
+    }
+    {
       const rel = await relationship(userId, recipientId);
       if (!rel.friends || rel.blocked) {
         res.status(403).json({ error: "You can only send files to friends who've accepted your request." });

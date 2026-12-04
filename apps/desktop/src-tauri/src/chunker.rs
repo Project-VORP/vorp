@@ -21,7 +21,7 @@ use std::io::Read;
 /// manifest overhead (a 4 GB file → ~65k chunks → ~2 MB manifest).
 const MIN_SIZE: u32 = 16 * 1024;
 const AVG_SIZE: u32 = 64 * 1024;
-const MAX_SIZE: u32 = 256 * 1024;
+pub(crate) const MAX_SIZE: u32 = 256 * 1024;
 pub const CHUNKER_VERSION: u32 = 1;
 
 /// Ceiling on manifest size. The manifest crosses IPC as JSON and lives in

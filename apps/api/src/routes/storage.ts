@@ -12,6 +12,8 @@ import { cleanFileName, BAD_FILE_NAME_ERROR } from "../util/fileName.js";
 import { batchGetAll, batchWriteAll } from "../util/dynamo.js";
 import { getUserSummaries } from "../util/users.js";
 import { STORAGE_LIMIT_BYTES, STORAGE_RETENTION_DAYS } from "../limits.js";
+import { rateLimitPerUser } from "../middleware/rateLimit.js";
+import { withStorageQuota } from "../util/storageQuota.js";
 
 const router: ReturnType<typeof Router> = Router();
 router.use(authMiddleware);
@@ -55,7 +57,7 @@ router.get("/", async (req, res) => {
   }
 });
 
-router.post("/upload", async (req, res) => {
+router.post("/upload", rateLimitPerUser({ capacity: 60, refillPerSec: 0.4, bucket: "storage-upload" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { fileSize, mimeType, parentFolder } = req.body;
@@ -94,18 +96,6 @@ router.post("/upload", async (req, res) => {
 
     const storageLimit = STORAGE_LIMIT_BYTES;
 
-    // Paged quota sum ("size" is a reserved word, hence the alias query).
-    const sizes = await allStorageRows(userId, "fileId, isFolder, s3Key, parentFolder, #s", { "#s": "size" });
-    const totalUsed = sizes.reduce((sum: number, item: any) => sum + (Number(item.size) || 0), 0);
-
-    if (totalUsed + Number(fileSize) > storageLimit) {
-      const limitGb = (storageLimit / (1024 * 1024 * 1024)).toFixed(0);
-      res.status(403).json({
-        error: `Storage limit reached (${limitGb} GB). Delete some files to free up space.`,
-      });
-      return;
-    }
-
     const fileId = uuid();
     // Sanitize filename for the S3 key so path traversal (../) and
     // backslashes can't escape the user's namespace. The *display* name
@@ -140,7 +130,25 @@ router.post("/upload", async (req, res) => {
     };
     // Rows expire via DDB TTL (epoch-seconds).
     item.ttl = Math.floor(Date.now() / 1000) + STORAGE_RETENTION_DAYS * 24 * 60 * 60;
-    await db.send(new PutCommand({ TableName: STORAGE_TABLE, Item: item }));
+
+    // Quota sum + row write under the per-user quota lock, so parallel
+    // uploads can't all pass the same read-sum check (util/storageQuota.ts).
+    const fits = await withStorageQuota(userId, async (totalUsed) => {
+      if (totalUsed + item.size > storageLimit) return false;
+      await db.send(new PutCommand({ TableName: STORAGE_TABLE, Item: item }));
+      return true;
+    });
+    if (fits === "busy") {
+      res.status(429).json({ error: "Another upload is still starting. Try again in a moment." });
+      return;
+    }
+    if (!fits) {
+      const limitGb = (storageLimit / (1024 * 1024 * 1024)).toFixed(0);
+      res.status(403).json({
+        error: `Storage limit reached (${limitGb} GB). Delete some files to free up space.`,
+      });
+      return;
+    }
 
     res.json({ fileId, uploadUrl });
   } catch (err) {
@@ -374,7 +382,7 @@ router.patch("/:fileId/move", async (req, res) => {
 const QUEUE_TABLE = process.env.QUEUE_TABLE || "vorp-file-queue";
 const MAX_FILES_PER_SEND = 100;
 
-router.post("/send", async (req, res) => {
+router.post("/send", rateLimitPerUser({ capacity: 30, refillPerSec: 0.2, bucket: "storage-send" }), async (req, res) => {
   try {
     const { userId } = (req as any).user as JWTPayload;
     const { fileIds, recipientId } = req.body;
@@ -389,9 +397,15 @@ router.post("/send", async (req, res) => {
       res.status(400).json({ error: "recipientId and fileIds[] required" });
       return;
     }
+    // Self-sends skipped the friend check and let one request loop up to
+    // 100 server-side 2 GB copies into your own inbox. Friends only.
+    if (recipientId === userId) {
+      res.status(400).json({ error: "You can't send a file to yourself." });
+      return;
+    }
     // Lands files in the recipient's auto-downloading inbox: accepted
     // friends only, never across a block (same rule as /queue/send).
-    if (recipientId !== userId) {
+    {
       const rel = await relationship(userId, recipientId);
       if (!rel.friends || rel.blocked) {
         res.status(403).json({ error: "You can only send files to friends who've accepted your request." });
