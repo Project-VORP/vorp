@@ -662,10 +662,18 @@ fn reveal_in_folder(p: &std::path::Path) -> Result<(), String> {
     std::process::Command::new("xdg-open").arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Open a file with its default app (workspace files). Only files in the
-/// receive folder or ones the person picked/dropped this session; any file
-/// not on the safe-to-open allowlist is revealed in its folder instead of
-/// launched. Folders open as before. Returns "opened" or "revealed".
+fn should_reveal_path(p: &std::path::Path) -> bool {
+    if p.is_file() {
+        !is_safe_to_open(p)
+    } else {
+        // A macOS directory can be an app bundle, so reveal directories
+        // there instead of letting `open` launch them.
+        cfg!(target_os = "macos")
+    }
+}
+
+/// Open or reveal a workspace, received, or user-selected path.
+/// Returns "opened" or "revealed".
 #[tauri::command(async)]
 fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     let p = std::path::Path::new(&path);
@@ -673,7 +681,7 @@ fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     if !open_allowed(&app, p) {
         return Err("VORP can only open files in your VORP folder or files you picked".into());
     }
-    if p.is_file() && !is_safe_to_open(p) {
+    if should_reveal_path(p) {
         reveal_in_folder(p)?;
         return Ok("revealed".into());
     }
@@ -1946,6 +1954,7 @@ mod tests {
             "w.website", "m.mht", "m.mhtml", "c.cer", "a.accde", "a.mdb", "x.xlam", "t.theme",
             "t.themepack", "s.searchConnector-ms", "archive.zip", "a.7z", "a.rar", "page.html",
             "img.svg", "m.docm", "m.xlsm", "photo.jpg.exe", "photo.jpg:evil.exe", "exe", "README",
+            "tool.app", "tool.command", "installer.pkg", "installer.dmg", "workflow.workflow",
         ] {
             assert!(!is_safe_to_open(Path::new(reveal)), "{reveal}");
         }
@@ -1955,6 +1964,27 @@ mod tests {
         ] {
             assert!(is_safe_to_open(Path::new(ok)), "{ok}");
         }
+    }
+
+    #[test]
+    fn folder_reveal_matches_the_platform_open_policy() {
+        assert_eq!(
+            should_reveal_path(&std::env::temp_dir()),
+            cfg!(target_os = "macos"),
+        );
+    }
+
+    #[test]
+    fn file_reveal_matches_safe_open_policy() {
+        let dir = std::env::temp_dir();
+        let safe = dir.join(format!("vorp-open-safe-{}.txt", std::process::id()));
+        let unsafe_file = dir.join(format!("vorp-open-unsafe-{}.exe", std::process::id()));
+        std::fs::write(&safe, b"x").unwrap();
+        std::fs::write(&unsafe_file, b"x").unwrap();
+        let result = (should_reveal_path(&safe), should_reveal_path(&unsafe_file));
+        let _ = std::fs::remove_file(&safe);
+        let _ = std::fs::remove_file(&unsafe_file);
+        assert_eq!(result, (false, true));
     }
 
     /// Bytes past the size announced at open are refused.
