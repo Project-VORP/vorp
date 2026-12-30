@@ -11,8 +11,10 @@
 Use Node 22 and pnpm 10 to match CI. Native desktop builds also require Rust and the MSVC toolchain on Windows. Run these commands from the repository root.
 
 - `pnpm install --frozen-lockfile` installs workspace dependencies. Run `pnpm build:core` before building or running apps that import `@vorp/core`.
-- `pnpm dev:desktop` starts Vite in the browser. `pnpm -C apps/desktop tauri dev` launches the native window. `pnpm build:desktop` builds the web UI.
+- `pnpm dev:desktop` starts Vite; open `http://localhost:1420/app.html` in a browser. `pnpm -C apps/desktop tauri dev` launches the native window. `pnpm build:desktop` builds the web UI.
 - `pnpm -C apps/api dev` starts the local Express API. `pnpm dev:signaling` starts the local signaling Worker through Wrangler.
+- Dev builds use the live API and signaling server by default. To test against local ones, set `VITE_API_URL=http://localhost:3001` and `VITE_SIGNAL_URL=ws://localhost:8787` in `apps/desktop/.env.local`.
+- The local API and signaling Worker need the same `JWT_SECRET`. Set it as an environment variable for the API and in `apps/signaling/.dev.vars` for signaling. The API also needs AWS credentials and its DynamoDB tables. Never commit these secrets.
 
 ## Coding Style
 
