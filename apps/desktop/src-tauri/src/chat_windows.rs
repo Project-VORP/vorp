@@ -89,7 +89,6 @@ fn focus_or_create(
         .maximizable(false)
         .minimizable(true)
         .decorations(true)
-        .transparent(false)
         .always_on_top(false)
         .skip_taskbar(false)
         .focused(true)

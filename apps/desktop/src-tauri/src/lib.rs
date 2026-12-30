@@ -222,8 +222,6 @@ async fn show_send_popup(app: tauri::AppHandle) -> Result<(), String> {
     let w = match app.get_webview_window("send-popup") {
         Some(w) => w,
         None => {
-            // Mirror the tauri.conf.json declaration. Logical 320x96, no
-            // decorations, transparent, always-on-top, skip taskbar.
             let builder = tauri::webview::WebviewWindowBuilder::new(
                 &app,
                 "send-popup",
@@ -235,13 +233,14 @@ async fn show_send_popup(app: tauri::AppHandle) -> Result<(), String> {
             .maximizable(false)
             .minimizable(false)
             .fullscreen(false)
-            .transparent(true)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .focused(false)
             .shadow(false)
             .visible(false);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.transparent(true);
             builder.build().map_err(|e| format!("send-popup build failed: {e}"))?
         }
     };
