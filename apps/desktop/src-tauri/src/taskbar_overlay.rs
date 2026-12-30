@@ -109,8 +109,6 @@ pub fn set_taskbar_overlay(app: AppHandle, count: u32) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, count);
-        // macOS: NSApp.dockTile.badgeLabel — different code path,
-        // ship later if/when macOS becomes a target.
-        Ok(())
+        Err("Taskbar overlays are only available on Windows".into())
     }
 }

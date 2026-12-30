@@ -161,10 +161,6 @@ fn write_clipboard(text: String) -> Result<(), String> {
     ctx.set_text(text).map_err(|e| e.to_string())
 }
 
-// Cross-platform shim for the interactive toast. The real impl lives
-// in toast.rs and is Windows-only — WinRT bindings don't exist on
-// macOS / Linux. Other platforms get a silent no-op so the JS caller
-// doesn't have to branch by OS; it just invokes and ignores Err.
 #[tauri::command]
 fn show_incoming_file_toast_cmd(
     sender_name: String,
@@ -179,7 +175,7 @@ fn show_incoming_file_toast_cmd(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (sender_name, file_name, transfer_id, avatar_url);
-        Ok(())
+        Err("Interactive transfer notifications are only available on Windows".into())
     }
 }
 
@@ -1025,27 +1021,38 @@ fn human_bytes(n: u64) -> String {
 /// Keep the computer from going to sleep while a transfer runs (a 99 TB send
 /// takes days). The display may still turn off. Call with false when done.
 #[tauri::command]
-fn keep_awake(on: bool) {
+fn keep_awake(on: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    unsafe {
+    {
+        use std::sync::mpsc::{self, Sender, SyncSender};
         use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
-        // Execution state is per thread, and Tauri commands may run on any
-        // thread, so set it on one long-lived dedicated thread instead.
-        static TX: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> = std::sync::OnceLock::new();
+
+        // Execution state is per-thread, so acquire and release on the same worker.
+        static TX: std::sync::OnceLock<Sender<(bool, SyncSender<bool>)>> = std::sync::OnceLock::new();
         let tx = TX.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, rx) = mpsc::channel::<(bool, SyncSender<bool>)>();
             std::thread::spawn(move || {
-                for want in rx {
-                    if want { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
-                    else { SetThreadExecutionState(ES_CONTINUOUS); }
+                for (want, reply) in rx {
+                    let state = if want { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+                    let previous = unsafe { SetThreadExecutionState(state) };
+                    let _ = reply.send(previous.0 != 0);
                 }
             });
             tx
         });
-        let _ = tx.send(on);
+        let (reply, result) = mpsc::sync_channel(1);
+        tx.send((on, reply)).map_err(|e| e.to_string())?;
+        if result.recv().map_err(|e| e.to_string())? {
+            Ok(())
+        } else {
+            Err("Windows could not change the system sleep state".into())
+        }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = on;
+    {
+        let _ = on;
+        Err("Transfer sleep inhibition is only available on Windows".into())
+    }
 }
 
 // `async` attribute: run off the main (UI) thread. Sync Tauri commands run on
@@ -1237,14 +1244,20 @@ fn set_run_on_startup(enable: bool) -> Result<(), String> {
             .set_value("VORP", &command)
             .map_err(|e| e.to_string())?;
     } else {
-        let _ = run_key.delete_value("VORP"); // ignore error if not present
+        if let Err(error) = run_key.delete_value("VORP") {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.to_string());
+            }
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
 #[cfg(not(target_os = "windows"))]
-fn set_run_on_startup(_enable: bool) -> Result<(), String> { Ok(()) }
+fn set_run_on_startup(_enable: bool) -> Result<(), String> {
+    Err("Launch at login is only available on Windows".into())
+}
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
@@ -1264,7 +1277,9 @@ fn get_run_on_startup() -> bool {
 
 #[tauri::command]
 #[cfg(not(target_os = "windows"))]
-fn get_run_on_startup() -> bool { false }
+fn get_run_on_startup() -> Result<bool, String> {
+    Err("Launch at login is only available on Windows".into())
+}
 
 /// Initialize the local VORP folder (~/VORP). v0.6.27 reverted the cloud
 /// projection (CfAPI sync root + placeholder fetching) — too many state
@@ -1283,11 +1298,17 @@ fn init_drive(token: String) -> Result<String, String> {
 fn refresh_drive() -> Result<u32, String> { Ok(0) }
 
 #[tauri::command]
-fn update_quick_send(friends: Vec<QuickSendEntry>) {
+fn update_quick_send(friends: Vec<QuickSendEntry>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let entries: Vec<(String, String)> = friends.into_iter().map(|f| (f.id, f.name)).collect();
         update_quick_send_registry(entries);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = friends;
+        Err("Explorer Quick Send is only available on Windows".into())
     }
 }
 
@@ -1731,6 +1752,20 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unsupported_desktop_operations_report_errors() {
+        assert!(set_run_on_startup(true).is_err());
+        assert!(set_run_on_startup(false).is_err());
+        assert!(get_run_on_startup().is_err());
+        assert!(keep_awake(true).is_err());
+        assert!(keep_awake(false).is_err());
+        assert!(term::term_open_viewer(String::new(), String::new(), 80, 24)
+            .unwrap_err().contains("only available on Windows"));
+        assert!(update_quick_send(Vec::new()).is_err());
+        assert!(show_incoming_file_toast_cmd(String::new(), String::new(), String::new(), None).is_err());
+    }
 
     /// Open a temp file, register it in recv_files, write 256 KB chunks
     /// in shuffled order (mirroring how the WebRTC engine delivers them),
