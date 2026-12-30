@@ -760,6 +760,9 @@ fn spawn_viewer(exe: &std::path::Path, port: u16, token: &str, cols: u16, rows: 
 /// Open a terminal window on this desktop showing the session.
 #[tauri::command]
 pub fn term_open_viewer(session_id: String, title: String, cols: u16, rows: u16) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("The shared terminal viewer is only available on Windows".into());
+    }
     if !sessions().lock().unwrap().contains_key(&session_id) { return Err("no such session".into()); }
     let port = ensure_listener()?;
     let token = format!("{:032x}", rand::random::<u128>());

@@ -196,11 +196,26 @@ pnpm dev:signaling         # wrangler dev
 
 ```bash
 pnpm -C packages/core test                 # transfer engine + delta sync
-pnpm -C apps/desktop test                  # predictor
+pnpm -C apps/desktop test                  # predictor and desktop integration tests
 pnpm -C apps/desktop test:rust             # Rust unit tests (cargo test --lib)
 pnpm -C apps/api exec tsc --noEmit
 pnpm -C apps/desktop exec tsc --noEmit
 ```
+
+### Desktop platform readiness
+
+Windows is the supported desktop release. The Apple Silicon CI job compiles and tests the native host without release credentials. A macOS release also needs runtime verification with a Windows peer and signed Mac update artifacts.
+
+| Integration | Windows | macOS and other non-Windows builds | Required for basic transfer |
+| --- | --- | --- | --- |
+| Launch at login | Registers the app through the Run registry | Unavailable | No |
+| Transfer sleep prevention | Requests a Windows idle-sleep assertion during active transfers | Unavailable. Transfers can run while the system is awake | No |
+| Shared-terminal viewer | Opens a native console window | Unavailable | No |
+| Shell and notifications | Explorer Quick Send, taskbar badges and interactive toast actions | Receive in the app. Native notifications depend on OS permissions | No |
+| Received-file provenance | Writes Mark of the Web on filesystems that support it | macOS quarantine is pending. Finder reveals folders and files outside the safe-open allowlist | Safe handling is required |
+| Automatic and manual updates | Uses the official signed Windows update feed | Unavailable until platform artifacts are verified | No |
+
+The table describes feature availability. macOS login, background transfers, and Windows interoperability require runtime verification before release.
 
 ### Running your own servers
 
