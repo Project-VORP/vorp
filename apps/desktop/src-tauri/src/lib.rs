@@ -1502,8 +1502,12 @@ pub fn run() {
     // so a release-time assembly would partially fail.
     let _ = prestage_p2p::p2p_prestage_sweep_expired();
 
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .append_invoke_initialization_script("window.__VORP_WINDOWS_INTEGRATIONS__ = true;")
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_shell::init())
