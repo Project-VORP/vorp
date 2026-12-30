@@ -181,7 +181,7 @@ pnpm build:core            # the apps import @vorp/core, so build it first
 ```bash
 cd apps/desktop
 pnpm tauri dev             # full app window
-# or: pnpm dev             # just the UI in a browser at http://localhost:1420
+# or: pnpm dev             # just the UI in a browser at http://localhost:1420/app.html
 ```
 
 By default the app talks to the hosted API and signaling server. To point it at your own, set `VITE_API_URL` and `VITE_SIGNAL_URL` in `apps/desktop/.env.local`.

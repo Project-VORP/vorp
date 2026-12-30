@@ -22,6 +22,7 @@ apps/mobile/ios/
 # Environment
 .env
 .env.local
+.dev.vars
 
 # OS
 .DS_Store
