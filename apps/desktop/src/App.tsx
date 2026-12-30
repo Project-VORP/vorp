@@ -14,6 +14,7 @@ import { VORP_PAIRS, paletteForSeed } from "./avatarPalette";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { TermSessionPanel, openTermStart } from "./TermSessionPanel";
 import { TERM_MIME, type TermInvite, endTermSession } from "./terminalSession";
+import { seedStartup, transferSleepInhibition } from "./desktopIntegrations";
 
 // Viral attribution: a user who landed on a /v/:code drop page and later
 // signed up counts as an "invited" signup. We persist the code at drop-page
@@ -193,6 +194,8 @@ function reportIceType(pc: RTCPeerConnection, source: "send" | "receive"): void 
 }
 
 const IS_TAURI_EARLY = !!(window as any).__TAURI_INTERNALS__;
+const HAS_WINDOWS_INTEGRATIONS = IS_TAURI_EARLY &&
+  (window as Window & { __VORP_WINDOWS_INTEGRATIONS__?: boolean }).__VORP_WINDOWS_INTEGRATIONS__ === true;
 if (IS_TAURI_EARLY) {
   document.documentElement.style.background = 'transparent';
   document.body.style.background = 'transparent';
@@ -249,17 +252,10 @@ function diskBackedFile(path: string, size: number, name: string): File {
   } as unknown as File;
 }
 
-// Keep the computer awake while any transfer runs (huge sends take days and
-// sleep would kill the connection). Counted, so overlapping transfers work.
-let awakeCount = 0;
-async function holdAwake(on: boolean) {
-  awakeCount = Math.max(0, awakeCount + (on ? 1 : -1));
-  if (on ? awakeCount !== 1 : awakeCount !== 0) return;
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("keep_awake", { on });
-  } catch { /* not in Tauri, or older build */ }
-}
+const holdAwake = transferSleepInhibition(HAS_WINDOWS_INTEGRATIONS, async (on) => {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("keep_awake", { on });
+});
 
 function makeTauriRecvSink(): AbortableSink {
   let handleId = 0;
@@ -1259,7 +1255,7 @@ function App() {
   const [updateVersion, setUpdateVersion] = useState<string>("");
   const [updateError, setUpdateError] = useState<string>("");
   const runUpdateCheck = async () => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     setUpdateStatus("checking");
     setUpdateError("");
     try {
@@ -1305,7 +1301,7 @@ function App() {
   // start (the app is tray-resident, so this effect doesn't re-run on a
   // tray restore), so there's nothing to yank out from under the user.
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let cancelled = false;
     (async () => {
       try {
@@ -1380,7 +1376,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let cancelled = false;
     let busy = false;
     const IDLE_MS = 10 * 60 * 1000;
@@ -1454,28 +1450,12 @@ function App() {
     };
   }, [applyReadyUpdate]);
 
-  // Open-on-startup default: VORP enrols itself in the user's Run
-  // registry once on first launch so file delivery + tray notifications
-  // work without remembering to launch it. We DO NOT re-enable on later
-  // launches — if the user disables VORP via Windows Settings → Apps →
-  // Startup, that choice persists. The in-app toggle was removed in
-  // v0.6.15; off-by-VORP is now a one-way trip via the OS UI.
+  // Seed the Windows Run key once so later disabling it in Settings sticks.
   useEffect(() => {
-    if (!IS_TAURI) return;
-    // v0.6.38: bumped flag from "vorp_startup_seeded" → "_v2" so existing
-    // installs re-seed once and pick up the --autostart Run-registry
-    // command. Without this they'd keep their old plain-exe command and
-    // wouldn't get the "start in tray" behavior at system login.
-    if (localStorage.getItem("vorp_startup_seeded_v2") === "1") return;
-    import("@tauri-apps/api/core").then(({ invoke }) => {
-      invoke("set_run_on_startup", { enable: true })
-        .then(() => {
-          localStorage.setItem("vorp_startup_seeded_v2", "1");
-          // Drop the old flag so we don't keep both forever.
-          localStorage.removeItem("vorp_startup_seeded");
-        })
-        .catch(() => {});
-    });
+    seedStartup(HAS_WINDOWS_INTEGRATIONS, localStorage, async () => {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_run_on_startup", { enable: true });
+    }).catch(() => {});
   }, []);
   const [quickSendIds, setQuickSendIds] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem("vorp_quick_send") || "[]"); } catch { return []; }
@@ -2803,7 +2783,7 @@ function App() {
   // and each redundant call rewrites the registry Explorer is reading.
   const lastQuickSendPayload = useRef("");
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     if (friends.length === 0) return;
     const accepted = friends.filter(f => f.status === "accepted");
     const lastBy: Record<string, number> = {};
@@ -2916,7 +2896,9 @@ function App() {
       // pending" indicator on the taskbar icon). Same trigger as
       // the tray dot — keep them visually consistent. Count is the
       // pending-queue length; 0 clears the overlay.
-      (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: items.length }).catch(() => {});
+      if (HAS_WINDOWS_INTEGRATIONS) {
+        (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: items.length }).catch(() => {});
+      }
 
       const isFirstLoad = queueFirstLoadRef.current;
       queueFirstLoadRef.current = false;
@@ -4332,7 +4314,9 @@ function App() {
     trayDotRef.current = null;
     if (IS_TAURI_EARLY) {
       (window as any).__TAURI_INTERNALS__?.invoke("set_tray_dot", { dot: false }).catch(() => {});
-      (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: 0 }).catch(() => {});
+      if (HAS_WINDOWS_INTEGRATIONS) {
+        (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: 0 }).catch(() => {});
+      }
     }
     setUser(null);
     setView("home");
@@ -7103,6 +7087,10 @@ function App() {
               // no backend change). Route it to the terminal panel — the
               // file-accept UI must never see it.
               if (msg.mimeType === TERM_MIME) {
+                if (!HAS_WINDOWS_INTEGRATIONS) {
+                  declineFlow();
+                  break;
+                }
                 setTermInvite({ roomId: msg.roomId, senderId: fromFriend.friendId, senderName, title: typeof msg.fileName === "string" && msg.fileName ? msg.fileName.slice(0, 120) : "Shared terminal" });
                 break;
               }
@@ -8313,7 +8301,7 @@ function App() {
       return;
     }
     notify("VORP", `${incomingFlow.senderName} is sending you ${prettyTransferName(incomingFlow.fileName)}`);
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     const senderFriend = friends.find(f => f.friendId === incomingFlow.senderId);
     const avatarUrl = senderFriend?.profilePicUrl || null;
     (window as any).__TAURI_INTERNALS__?.invoke("show_incoming_file_toast_cmd", {
@@ -8333,7 +8321,7 @@ function App() {
   // Re-attach when incomingFlow changes so the listener closure sees
   // the live request instead of a stale snapshot.
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let off: (() => void) | null = null;
     let offDisposed = false; // listen() resolves async; don't leak if cleaned up first
     import("@tauri-apps/api/event").then(({ listen }) => {
@@ -9604,7 +9592,7 @@ function App() {
         setQuickSendIds(updated);
         localStorage.setItem("vorp_quick_send", JSON.stringify(updated));
         // Update Windows right-click menu with new friends list
-        if (IS_TAURI) {
+        if (HAS_WINDOWS_INTEGRATIONS) {
           const friendData = updated
             .map(id => acceptedFriends.find(f => f.friendId === id))
             .filter(Boolean)
@@ -9762,7 +9750,9 @@ function App() {
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 13 }}>VORP {appVersion ? `v${appVersion}` : ""}</div>
                       <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
-                        {updateStatus === "idle" && "Click to check for updates"}
+                        {updateStatus === "idle" && (HAS_WINDOWS_INTEGRATIONS
+                          ? "Click to check for updates"
+                          : "In-app updates are unavailable on this platform")}
                         {updateStatus === "checking" && "Checking…"}
                         {updateStatus === "up-to-date" && "You're on the latest version"}
                         {updateStatus === "downloading" && `Downloading v${updateVersion}…`}
@@ -9772,12 +9762,12 @@ function App() {
                     </div>
                     <button
                       onClick={runUpdateCheck}
-                      disabled={updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready"}
+                      disabled={!HAS_WINDOWS_INTEGRATIONS || updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready"}
                       style={{
                         padding: "8px 14px", fontSize: 12, fontWeight: 500,
                         background: "rgba(255,255,255,0.06)",
                         color: "#fff", border: "1px solid rgba(255,255,255,0.1)",
-                        borderRadius: 8, cursor: updateStatus === "idle" || updateStatus === "up-to-date" || updateStatus === "error" ? "pointer" : "not-allowed",
+                        borderRadius: 8, cursor: HAS_WINDOWS_INTEGRATIONS && (updateStatus === "idle" || updateStatus === "up-to-date" || updateStatus === "error") ? "pointer" : "not-allowed",
                         opacity: updateStatus === "checking" || updateStatus === "downloading" ? 0.6 : 1,
                         whiteSpace: "nowrap",
                       }}
@@ -10003,7 +9993,7 @@ function App() {
                       <div>
                         <div style={{ fontSize: 13 }}>Open VORP folder</div>
                         <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
-                          Show your VORP folder in File Explorer
+                          {HAS_WINDOWS_INTEGRATIONS ? "Show your VORP folder in File Explorer" : "Show your VORP folder"}
                         </div>
                       </div>
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M9 18l6-6-6-6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
@@ -10455,7 +10445,7 @@ function App() {
                   <img src="/logo-mark.png" alt="VORP" className="vorp-logo-img" />
                 </button>
                 <div className="vorp-header-actions">
-                  <button
+                  {HAS_WINDOWS_INTEGRATIONS && <button
                     className="vorp-icon-btn"
                     onClick={() => openTermStart()}
                     title="Shared terminal"
@@ -10465,7 +10455,7 @@ function App() {
                       <rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" strokeWidth="1.5"/>
                       <path d="M7 9l3 3-3 3M12.5 15H17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
                     </svg>
-                  </button>
+                  </button>}
                   <button
                     className="vorp-icon-btn"
                     onClick={async () => {
@@ -11017,8 +11007,9 @@ function App() {
                     >
                       paste
                     </span>
-                    , drop files, and right-click<br />
-                    files in File Explorer
+                    {HAS_WINDOWS_INTEGRATIONS
+                      ? <>, drop files, and right-click<br />files in File Explorer</>
+                      : " and drop files"}
                   </div>
                 </motion.div>
               ) : view === "send" || view === "receive" ? (
@@ -11458,30 +11449,27 @@ function App() {
                 Welcome to VORP
               </div>
               <div style={{ fontSize: 13, color: "rgba(255,255,255,0.55)", marginBottom: 22, lineHeight: 1.55 }}>
-                Three ways to send a file. Pick whichever fits the moment.
+                Pick the way to send a file that fits the moment.
               </div>
 
               {[
                 {
-                  num: "1",
                   title: "Drop on a contact",
                   body: "Add a friend by username, then drag a file onto them. Direct peer-to-peer, any size.",
                 },
-                {
-                  num: "2",
+                ...(HAS_WINDOWS_INTEGRATIONS ? [{
                   title: "Right-click in File Explorer",
                   body: "Windows shortcut: VORP → Send to Friend, or Create Link to share with anyone.",
-                },
+                }] : []),
                 {
-                  num: "3",
                   title: "Receive with code",
                   body: "Someone sent you something? Click \"Receive with code\" and paste it.",
                 },
-              ].map((step) => (
-                <div key={step.num} style={{
+              ].map((step, index) => (
+                <div key={step.title} style={{
                   display: "flex", gap: 14, alignItems: "flex-start",
                   padding: "14px 0",
-                  borderTop: step.num === "1" ? "1px solid rgba(255,255,255,0.05)" : undefined,
+                  borderTop: index === 0 ? "1px solid rgba(255,255,255,0.05)" : undefined,
                   borderBottom: "1px solid rgba(255,255,255,0.05)",
                 }}>
                   <div style={{
@@ -11490,7 +11478,7 @@ function App() {
                     display: "flex", alignItems: "center", justifyContent: "center",
                     fontSize: 12, fontWeight: 600, color: "rgba(255,255,255,0.8)",
                     flexShrink: 0, marginTop: 1,
-                  }}>{step.num}</div>
+                  }}>{index + 1}</div>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 3 }}>{step.title}</div>
                     <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 1.5 }}>{step.body}</div>
@@ -12088,7 +12076,7 @@ function App() {
 
         {/* Shared terminal: control card, start dialog and invite popup.
             The terminal itself is a real terminal window on each desktop. */}
-        {createPortal(
+        {HAS_WINDOWS_INTEGRATIONS && createPortal(
           <TermSessionPanel
             deps={{
               ws: () => flowWsRef.current,
