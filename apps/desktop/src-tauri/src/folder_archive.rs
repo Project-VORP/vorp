@@ -542,7 +542,7 @@ mod tests {
     use super::*;
 
     fn unique_tmp(tag: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
+        let mut p = std::env::temp_dir().canonicalize().unwrap();
         // Tests run single-threaded enough that pid+tag is unique; probe anyway.
         let mut n = 0u32;
         loop {
@@ -554,6 +554,42 @@ mod tests {
             n += 1;
         }
         p
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn archive_rejects_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/data"), b"received").unwrap();
+        let archive = root.join("archive.vorpfolder");
+        pack_to(&src, &archive).unwrap();
+
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(&root, dest.join("nested")).unwrap();
+        assert!(unpack_to(&archive, &dest).is_err());
+        assert!(!root.join("data").exists());
+    }
+
+    #[test]
+    fn archive_extraction_preserves_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("data"), b"received").unwrap();
+        let archive = root.join("archive.vorpfolder");
+        pack_to(&src, &archive).unwrap();
+
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("data"), b"original").unwrap();
+        assert!(unpack_to(&archive, &dest).is_err());
+        assert_eq!(fs::read(dest.join("data")).unwrap(), b"original");
+    }
     }
 
     #[test]
