@@ -1437,6 +1437,36 @@ impl ReceiveStage {
         let current = open_receive_dir(path.parent().unwrap())?;
         Self::same_inode(fstat(current)?, fstat(&self.parent)?)
     }
+
+    fn validate(&self, path: &std::path::Path, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+
+        self.check_parent(path)
+            .and_then(|_| Self::check_entry(&self.parent, self.name.as_ref(), &self.dir))
+            .and_then(|_| Self::check_entry(&self.dir, Self::PARTIAL.as_ref(), file))
+            .map_err(|e| format!("Receive directory changed or is unavailable: {e}"))?;
+        match statat(&self.parent, path.file_name().unwrap(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(()),
+            Ok(_) => Err("The receive destination is now occupied".into()),
+            Err(e) => Err(format!("Receive destination is unavailable: {e}")),
+        }
+    }
+
+    fn publish(&self, path: &std::path::Path, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{renameat_with, RenameFlags};
+        self.validate(path, file)?;
+        let leaf = path.file_name().unwrap();
+        renameat_with(&self.dir, Self::PARTIAL, &self.parent, leaf, RenameFlags::NOREPLACE)
+            .map_err(|e| format!("Could not publish the received file: {e}"))?;
+        if let Err(e) = self.remove_dir() {
+            eprintln!("Could not remove the empty receive staging directory: {e}");
+        }
+        self.check_parent(path)
+            .and_then(|_| Self::check_entry(&self.parent, leaf, file))
+            .map_err(|e| format!("Receive destination changed during completion: {e}"))
+    }
+
     fn remove_dir(&self) -> rustix::io::Result<()> {
         use rustix::fs::{unlinkat, AtFlags};
         match Self::check_entry(&self.parent, self.name.as_ref(), &self.dir) {
