@@ -251,7 +251,23 @@ fn pack_to(src: &Path, archive_path: &Path) -> Result<PackStats, String> {
 
 /// Core unpacker: read `archive_path` and materialize every entry under
 /// `dest_root` (which must already exist). Returns the file count.
+#[cfg(test)]
 fn unpack_to(archive_path: &Path, dest_root: &Path) -> Result<u64, String> {
+    #[cfg(target_os = "macos")]
+    let root = crate::open_receive_dir(dest_root).map_err(|e| e.to_string())?;
+    unpack_into(
+        archive_path,
+        dest_root,
+        #[cfg(target_os = "macos")]
+        &root,
+    )
+}
+
+fn unpack_into(
+    archive_path: &Path,
+    dest_root: &Path,
+    #[cfg(target_os = "macos")] root: &rustix::fd::OwnedFd,
+) -> Result<u64, String> {
     let f = File::open(archive_path).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(f);
 
@@ -279,11 +295,24 @@ fn unpack_to(archive_path: &Path, dest_root: &Path) -> Result<u64, String> {
         r.read_exact(&mut flen_b).map_err(|e| e.to_string())?;
         let mut remaining = u64::from_le_bytes(flen_b);
 
-        let dest = dest_root.join(Path::new(&rel));
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let out = File::create(&dest).map_err(|e| e.to_string())?;
+        let rel_path = Path::new(&rel);
+        let dest = dest_root.join(rel_path);
+        #[cfg(target_os = "macos")]
+        let out = {
+            let parent = root.try_clone().map_err(|e| e.to_string())?;
+            let parent = crate::open_receive_subdirs(parent, rel_path.parent().unwrap())
+                .map_err(|e| e.to_string())?;
+            crate::ensure_free_space_at(&parent, remaining)?;
+            crate::create_receive_file_at(&parent, rel_path.file_name().unwrap())
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let out = {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            File::create_new(&dest).map_err(|e| e.to_string())?
+        };
         let mut bw = BufWriter::new(out);
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
@@ -295,6 +324,8 @@ fn unpack_to(archive_path: &Path, dest_root: &Path) -> Result<u64, String> {
             remaining -= n as u64;
         }
         bw.flush().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        bw.get_ref().sync_all().map_err(|e| e.to_string())?;
         drop(bw);
         // Each extracted file came from someone else: tag it like a download.
         crate::util::mark_downloaded(&dest);
@@ -359,19 +390,124 @@ pub fn pack_folder(folder_path: String) -> Result<PackResult, String> {
 pub fn unpack_folder(archive_path: String, folder_name: String) -> Result<UnpackResult, String> {
     let dir = crate::vorp_save_dir()?;
     let safe = sanitize_folder(&folder_name);
-    let mut dest_root = dir.join(&safe);
-    let mut i = 2u32;
-    while dest_root.exists() {
-        dest_root = dir.join(format!("{} ({})", safe, i));
-        i += 1;
-    }
-    fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-
-    let file_count = unpack_to(Path::new(&archive_path), &dest_root)?;
+    let (dest_root, file_count) = unpack_in_selected_dir(Path::new(&archive_path), &dir, &safe)?;
     Ok(UnpackResult {
         dest_dir: dest_root.to_string_lossy().to_string(),
         file_count,
     })
+}
+
+fn folder_candidate(name: &str, attempt: usize) -> String {
+    if attempt == 0 {
+        name.into()
+    } else {
+        format!("{name} ({})", attempt + 1)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unpack_in_selected_dir(
+    archive: &Path,
+    dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, u64), String> {
+    for attempt in 0..1000 {
+        let dest = dir.join(folder_candidate(name, attempt));
+        match fs::create_dir(&dest) {
+            Ok(()) => {
+                let count = unpack_into(archive, &dest)?;
+                return Ok((dest, count));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("Could not find a free directory name for {name}"))
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_in_selected_dir(
+    archive: &Path,
+    dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, u64), String> {
+    use crate::ReceiveStage;
+    use rustix::fs::{fstat, mkdirat, renameat_with, unlinkat, AtFlags, Mode, RenameFlags};
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+
+    let parent = crate::open_receive_dir(dir).map_err(|e| e.to_string())?;
+    let parent_stat = fstat(&parent).map_err(|e| e.to_string())?;
+    let mut stage = format!(".vorp-unpack-{:032x}", rand::random::<u128>());
+    mkdirat(&parent, stage.as_str(), Mode::RWXU).map_err(|e| e.to_string())?;
+    let fd = crate::open_receive_child_dir(&parent, OsStr::new(&stage), false)
+        .map_err(|e| e.to_string())?;
+    let check_parent = || -> Result<(), String> {
+        crate::open_receive_dir(dir)
+            .and_then(fstat)
+            .and_then(|current| ReceiveStage::same_inode(current, parent_stat))
+            .map_err(|e| format!("Receive folder changed or is unavailable: {e}"))
+    };
+    let stage_matches = |entry: &str| {
+        ReceiveStage::check_entry(&parent, OsStr::new(entry), &fd).is_ok()
+    };
+
+    let result = (|| {
+        let count = unpack_into(archive, &dir.join(&stage), &fd)?;
+        check_parent()?;
+        for attempt in 0..1000 {
+            let candidate = folder_candidate(name, attempt);
+            if !stage_matches(&stage) {
+                return Err("Archive staging folder changed while unpacking".into());
+            }
+            match renameat_with(&parent, stage.as_str(), &parent, candidate.as_str(), RenameFlags::NOREPLACE) {
+                Ok(()) => {
+                    stage = candidate;
+                    check_parent()?;
+                    if !stage_matches(&stage) {
+                        return Err("Archive destination changed while unpacking".into());
+                    }
+                    return Ok((dir.join(&stage), count));
+                }
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(format!("Could not find a free directory name for {name}"))
+    })();
+
+    if result.is_err() {
+        let _ = clear_unpacked_dir(&fd);
+        if stage_matches(&stage) {
+            let _ = unlinkat(&parent, stage.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn clear_unpacked_dir(dir: &rustix::fd::OwnedFd) -> rustix::io::Result<()> {
+    use rustix::fs::{unlinkat, AtFlags, Dir, FileType};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut entries = Dir::read_from(dir)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if entry.file_type() == FileType::Directory {
+            let name = std::ffi::OsStr::from_bytes(name.to_bytes());
+            let child = crate::open_receive_child_dir(dir, name, false)?;
+            clear_unpacked_dir(&child)?;
+            crate::ReceiveStage::check_entry(dir, name, &child)?;
+            unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+        } else {
+            unlinkat(dir, name, AtFlags::empty())?;
+        }
+    }
+    Ok(())
 }
 
 /// Cheap dir/file probe so the drag-drop handler can route a dropped path
