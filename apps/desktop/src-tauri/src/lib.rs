@@ -712,7 +712,7 @@ async fn download_to_temp(url: String, file_name: String) -> Result<String, Stri
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
-    util::mark_downloaded(&dest);
+    util::mark_downloaded_checked(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -853,7 +853,7 @@ fn save_received_file(file_name: String, data: Vec<u8>) -> Result<String, String
         return Err(e.to_string());
     }
     drop(file);
-    util::mark_downloaded(&dest);
+    util::finish_download(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -899,6 +899,7 @@ mod receive_path_tests {
         file.write_all(b"photo").unwrap();
         assert_eq!(path, selected.join("album/photo.jpg"));
         assert_eq!(fs::read(&path).unwrap(), b"photo");
+        util::verify_downloaded(&path).unwrap();
 
         for invalid in ["/absolute", "../escape", "a/../escape", "a//empty", "a/./dot", "a\\b"] {
             assert!(create_unique_in_dir(&selected, invalid).is_err(), "{invalid}");
@@ -1138,7 +1139,17 @@ fn create_unique_in_dir(dir: &std::path::Path, file_name: &str) -> Result<(std::
         #[cfg(not(target_os = "macos"))]
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dest);
         match file {
-            Ok(f) => return Ok((f, dest)),
+            Ok(f) => {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = util::mark_downloaded_checked(&dest) {
+                    if ReceiveStage::check_entry(&parent, &candidate, &f).is_ok() {
+                        rustix::fs::unlinkat(&parent, &candidate, rustix::fs::AtFlags::empty())
+                            .map_err(|e| format!("{error}; could not remove empty file: {e}"))?;
+                    }
+                    return Err(error);
+                }
+                return Ok((f, dest));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -1526,6 +1537,9 @@ impl ReceiveStage {
     fn publish(&self, path: &std::path::Path, file: &std::fs::File) -> Result<(), String> {
         use rustix::fs::{renameat_with, RenameFlags};
         self.validate(path, file)?;
+        let staged = path.parent().unwrap().join(&self.name).join(Self::PARTIAL);
+        util::mark_downloaded_checked(&staged)?;
+        self.validate(path, file)?;
         let leaf = path.file_name().unwrap();
         renameat_with(&self.dir, Self::PARTIAL, &self.parent, leaf, RenameFlags::NOREPLACE)
             .map_err(|e| format!("Could not publish the received file: {e}"))?;
@@ -1569,7 +1583,7 @@ async fn download_streamed(url: String, file_name: String, expected_size: Option
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
-    util::mark_downloaded(&dest);
+    util::finish_download(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -2377,6 +2391,8 @@ mod tests {
         write_chunk_to_handle(id, 0, b"retry").unwrap();
         recv_close(other).unwrap();
         recv_close(id).unwrap();
+        #[cfg(target_os = "macos")]
+        util::verify_downloaded(&path).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"retry");
         assert_eq!(std::fs::read(other_path).unwrap(), b"other");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

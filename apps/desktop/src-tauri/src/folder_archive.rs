@@ -328,7 +328,7 @@ fn unpack_into(
         bw.get_ref().sync_all().map_err(|e| e.to_string())?;
         drop(bw);
         // Each extracted file came from someone else: tag it like a download.
-        crate::util::mark_downloaded(&dest);
+        crate::util::mark_downloaded_checked(&dest)?;
         file_count += 1;
     }
 
@@ -454,6 +454,11 @@ fn unpack_in_selected_dir(
 
     let result = (|| {
         let count = unpack_into(archive, &dir.join(&stage), &fd)?;
+        check_parent()?;
+        if !stage_matches(&stage) {
+            return Err("Archive staging folder changed while unpacking".into());
+        }
+        crate::util::mark_downloaded_checked(&dir.join(&stage))?;
         check_parent()?;
         for attempt in 0..1000 {
             let candidate = folder_candidate(name, attempt);
@@ -617,6 +622,8 @@ mod tests {
         let (published, count) = unpack_in_selected_dir(&archive, &dest, "album").unwrap();
         assert_eq!(count, 1);
         assert_eq!(published, dest.join("album (2)"));
+        crate::util::verify_downloaded(&published).unwrap();
+        crate::util::verify_downloaded(&published.join("nested/data")).unwrap();
         assert_eq!(fs::read(published.join("nested/data")).unwrap(), b"received");
     }
 

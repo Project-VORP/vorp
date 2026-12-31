@@ -266,7 +266,7 @@ pub fn chunk_assemble(manifest: Manifest, out_path: String) -> Result<String, St
     let (file, dest) = resolve_assemble_dest(&out_path)?;
     match assemble_into(&manifest, file) {
         Ok(()) => {
-            crate::util::mark_downloaded(&dest);
+            crate::util::finish_download(&dest)?;
             Ok(dest.to_string_lossy().to_string())
         }
         Err(e) => {

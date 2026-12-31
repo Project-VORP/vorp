@@ -275,7 +275,7 @@ pub async fn queue_download_decrypt_streaming(
 
     match inner {
         Ok(()) => {
-            crate::util::mark_downloaded(&dest);
+            crate::util::finish_download(&dest)?;
             Ok(dest.to_string_lossy().to_string())
         }
         Err(e) => {
