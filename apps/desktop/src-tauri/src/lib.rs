@@ -731,46 +731,57 @@ async fn stream_url_to_file(url: &str, std_file: std::fs::File) -> Result<(), St
 }
 
 /// Path to the persisted "receive folder" override. One line of text =
-/// absolute path. If the file exists and points to an existing
-/// directory, vorp_save_dir() returns that. Otherwise it falls back to
-/// the default $HOME/VORP. Living in the config dir means it survives
-/// reinstalls and is per-user on shared machines.
+/// absolute path.
 fn receive_folder_config_path() -> Option<std::path::PathBuf> {
     let dir = dirs::config_dir()?.join("vorp");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("receive-folder.txt"))
 }
 
-/// Resolve the user's receive folder. Honors a persisted override if
-/// set + still valid, otherwise auto-creates $HOME/VORP. Everything
-/// VORP writes to disk on receive — P2P blobs, queue downloads,
-/// drop-link downloads — goes here.
-pub fn vorp_save_dir() -> Result<std::path::PathBuf, String> {
-    // Override path takes precedence ONLY if it exists on disk. We don't
-    // auto-create a user-chosen folder — if they pointed at a path that
-    // got deleted, fall back to the default rather than re-creating
-    // their old folder in some unexpected place.
-    if let Some(cfg) = receive_folder_config_path() {
-        if let Ok(s) = std::fs::read_to_string(&cfg) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                let p = std::path::PathBuf::from(trimmed);
-                if p.is_dir() {
-                    return Ok(p);
-                }
+fn configured_receive_folder(cfg: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    match std::fs::read_to_string(cfg) {
+        Ok(path) if !path.trim().is_empty() => {
+            let path = std::path::PathBuf::from(path.trim());
+            #[cfg(target_os = "macos")]
+            {
+                open_receive_dir(&path)
+                    .map_err(|e| format!("Receive folder unavailable ({}): {e}", path.display()))?;
+                Ok(Some(path))
             }
+            #[cfg(not(target_os = "macos"))]
+            Ok(path.is_dir().then_some(path))
+        }
+        #[cfg(target_os = "macos")]
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Could not read the receive folder setting: {e}"))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Resolve the persisted receive folder or create the default $HOME/VORP.
+pub fn vorp_save_dir() -> Result<std::path::PathBuf, String> {
+    if let Some(cfg) = receive_folder_config_path() {
+        if let Some(path) = configured_receive_folder(&cfg)? {
+            return Ok(path);
         }
     }
-    // Default: $HOME/VORP, auto-create.
+
     let home = dirs::home_dir().ok_or_else(|| "home dir unavailable".to_string())?;
     let folder = home.join("VORP");
+    #[cfg(target_os = "macos")]
+    {
+        let home = open_receive_dir(&home).map_err(|e| e.to_string())?;
+        open_receive_child_dir(&home, std::ffi::OsStr::new("VORP"), true)
+            .map_err(|e| format!("Receive folder unavailable ({}): {e}", folder.display()))?;
+    }
+    #[cfg(not(target_os = "macos"))]
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     Ok(folder)
 }
 
 /// Return the current effective receive folder so the UI can render it
-/// in Settings without re-deriving the logic. Mirrors vorp_save_dir()
-/// exactly — same fallback rules.
+/// in Settings without re-deriving the logic.
 #[tauri::command]
 fn get_receive_folder() -> Result<String, String> {
     let dir = vorp_save_dir()?;
@@ -786,7 +797,13 @@ fn set_receive_folder(app: tauri::AppHandle, path: String) -> Result<String, Str
     let cfg = receive_folder_config_path().ok_or_else(|| "config dir unavailable".to_string())?;
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
-        let _ = std::fs::remove_file(&cfg);
+        match std::fs::remove_file(&cfg) {
+            Ok(()) => {}
+            Err(e) if cfg!(target_os = "macos") && e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e.to_string());
+            }
+            Err(_) => {}
+        }
     } else {
         let p = std::path::PathBuf::from(&trimmed);
         if !p.is_dir() {
@@ -799,7 +816,14 @@ fn set_receive_folder(app: tauri::AppHandle, path: String) -> Result<String, Str
         if !app.try_fs_scope().map(|s| s.is_allowed(&p)).unwrap_or(false) {
             return Err("pick the folder with the folder picker".into());
         }
-        std::fs::write(&cfg, &trimmed).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let trimmed = {
+            let resolved = p.canonicalize().map_err(|e| e.to_string())?;
+            open_receive_dir(&resolved).map_err(|e| e.to_string())?;
+            resolved.into_os_string().into_string()
+                .map_err(|_| "Receive folder path is not valid UTF-8".to_string())?
+        };
+        std::fs::write(&cfg, trimmed).map_err(|e| e.to_string())?;
     }
     let effective = vorp_save_dir()?;
     Ok(effective.to_string_lossy().to_string())
