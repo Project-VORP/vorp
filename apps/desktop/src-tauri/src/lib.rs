@@ -1387,6 +1387,64 @@ fn recv_abort(handle_id: u64) -> Result<(), String> {
         let _ = util::remove_file_retry(&p);
     }
     Ok(())
+
+#[cfg(target_os = "macos")]
+struct ReceiveStage {
+    parent: rustix::fd::OwnedFd,
+    dir: rustix::fd::OwnedFd,
+    name: String,
+}
+
+#[cfg(target_os = "macos")]
+impl ReceiveStage {
+    const PARTIAL: &str = "partial";
+
+    fn create(parent: rustix::fd::OwnedFd) -> Result<(std::fs::File, Self), String> {
+        use rustix::fs::{mkdirat, Mode};
+
+        // Stage on the destination volume so publishing can be atomic.
+        let name = format!(".vorp-receive-{:032x}", rand::random::<u128>());
+        mkdirat(&parent, &name, Mode::RWXU).map_err(|e| e.to_string())?;
+        let dir = open_receive_child_dir(&parent, name.as_ref(), false).map_err(|e| e.to_string())?;
+        let stage = Self { parent, dir, name };
+        match create_receive_file_at(&stage.dir, Self::PARTIAL.as_ref()) {
+            Ok(file) => Ok((file, stage)),
+            Err(e) => {
+                let _ = stage.remove_dir();
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn same_inode(left: rustix::fs::Stat, right: rustix::fs::Stat) -> rustix::io::Result<()> {
+        if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino) {
+            return Err(rustix::io::Errno::STALE);
+        }
+        Ok(())
+    }
+
+    fn check_entry(
+        dir: impl rustix::fd::AsFd,
+        name: &std::ffi::OsStr,
+        expected: impl rustix::fd::AsFd,
+    ) -> rustix::io::Result<()> {
+        use rustix::fs::{fstat, statat, AtFlags};
+        Self::same_inode(statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?, fstat(expected)?)
+    }
+
+    fn check_parent(&self, path: &std::path::Path) -> rustix::io::Result<()> {
+        use rustix::fs::fstat;
+        let current = open_receive_dir(path.parent().unwrap())?;
+        Self::same_inode(fstat(current)?, fstat(&self.parent)?)
+    }
+    fn remove_dir(&self) -> rustix::io::Result<()> {
+        use rustix::fs::{unlinkat, AtFlags};
+        match Self::check_entry(&self.parent, self.name.as_ref(), &self.dir) {
+            Ok(()) => unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Stream-download a URL straight to ~/VORP/<file_name>. Peak memory is one
