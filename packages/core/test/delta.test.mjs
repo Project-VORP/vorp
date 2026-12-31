@@ -50,6 +50,10 @@ function manifestFor(chunks, fileName) {
   return { manifest: { fileName, fileSize: size, chunkerVersion: 1, chunks: refs }, total: size };
 }
 
+function bufSlice(b, off, len) {
+  return b.buffer.slice(b.byteOffset + off, b.byteOffset + off + len);
+}
+
 function bytes(seed, n) {
   const a = new Uint8Array(n);
   let x = seed >>> 0;
@@ -70,11 +74,13 @@ async function run() {
       readChunk: async (off, len) => {
         // serve from concatenated source
         const all = Buffer.concat(C.map(Buffer.from));
-        return all.buffer.slice(off, off + len);
+        return bufSlice(all, off, len);
       },
     });
     const recvRes = await recvP;
     assert(sendRes.ok, "first send should succeed: " + JSON.stringify(sendRes));
+    assert.equal(sendRes.chunksSent, 4, "first send reports all 4 chunks sent");
+    assert.equal(sendRes.chunksDeduped, 0, "first send reports 0 chunks deduped");
     assert.equal(recvRes.bytesReceived, manifest.fileSize, "first send transfers whole file");
     assert.deepEqual([...store.map.__lastAssembled], [...Buffer.concat(C.map(Buffer.from))], "assembled bytes match");
     console.log("✓ test 1: first send transfers all chunks");
@@ -97,10 +103,12 @@ async function run() {
     const allV2 = Buffer.concat(v2.map(Buffer.from));
     const sendRes = await deltaSend({
       manifest: m2, channel: sender,
-      readChunk: async (off, len) => allV2.buffer.slice(off, off + len),
+      readChunk: async (off, len) => bufSlice(allV2, off, len),
     });
     const recvRes = await recvP;
     assert(sendRes.ok, "resend should succeed");
+    assert.equal(sendRes.chunksSent, 1, "resend reports 1 chunk sent");
+    assert.equal(sendRes.chunksDeduped, 3, "resend reports 3 chunks deduped");
     // Only the single changed 4000-byte chunk should have been received.
     assert.equal(recvRes.bytesReceived, 4000, `only changed chunk transfers, got ${recvRes.bytesReceived}`);
     // The chunk-bytes on the wire (sender side) should be ~4000 + small header,
@@ -136,7 +144,7 @@ async function run() {
     let sawRatio = -1;
     const res = await deltaSend({
       manifest, channel: sender,
-      readChunk: async (off, len) => all.buffer.slice(off, off + len),
+      readChunk: async (off, len) => bufSlice(all, off, len),
       onHandshake: ({ dedupRatio }) => { sawRatio = dedupRatio; return dedupRatio >= 0.5; },
     });
     assert(!res.ok && res.reason === "low-dedup", `novel file should abort, got ${JSON.stringify(res)}`);
@@ -161,13 +169,70 @@ async function run() {
     const allV2 = Buffer.concat(v2.map(Buffer.from));
     const res2 = await deltaSend({
       manifest: m2, channel: s2,
-      readChunk: async (off, len) => allV2.buffer.slice(off, off + len),
+      readChunk: async (off, len) => bufSlice(allV2, off, len),
       onHandshake: ({ dedupRatio }) => dedupRatio >= 0.5,
     });
     const recvRes2 = await recvP2;
     assert(res2.ok, `high-overlap resend should proceed, got ${JSON.stringify(res2)}`);
     assert.equal(recvRes2.bytesReceived, 4000, "only the one changed chunk should transfer");
     console.log("✓ test 4b: high-overlap file → gate proceeds, only changed chunk moves");
+  }
+
+  // ── Test 5: truncated chunk frame fails cleanly instead of RangeError ──
+  {
+    const { manifest } = manifestFor([bytes(1, 100)], "t.bin");
+    const { sender, receiver } = makeChannelPair();
+    const recvP = deltaReceive({ channel: receiver, store: makeStore(), outPath: () => "t.bin" });
+    const mBuf = Buffer.concat([Buffer.from([0x10]), Buffer.from(JSON.stringify(manifest))]);
+    sender.send(bufSlice(mBuf, 0, mBuf.byteLength));
+    await new Promise(r => setTimeout(r, 10));
+    receiver.onmessage({ data: new Uint8Array([0x12, 0x00]).buffer });
+    await assert.rejects(recvP, /truncated chunk/);
+    console.log("✓ test 5: truncated chunk frame rejected cleanly");
+  }
+
+  // ── Test 6: duplicate MANIFEST mid-transfer is ignored ──
+  {
+    const C = [bytes(1, 100), bytes(2, 100)];
+    const { manifest } = manifestFor(C, "dup.bin");
+    const store = makeStore();
+    const { sender, receiver } = makeChannelPair();
+    const recvP = deltaReceive({ channel: receiver, store, outPath: () => "dup.bin" });
+    const all = Buffer.concat(C.map(Buffer.from));
+    let injected = false;
+    const origSend = sender.send;
+    sender.send = (buf) => {
+      origSend(buf);
+      if (!injected && new DataView(buf).getUint8(0) === 0x12) {
+        injected = true;
+        // Replay MANIFEST after the first chunk leaves; receiver must ignore it.
+        const mBuf = Buffer.concat([Buffer.from([0x10]), Buffer.from(JSON.stringify(manifest))]);
+        origSend(bufSlice(mBuf, 0, mBuf.byteLength));
+      }
+    };
+    const sendRes = await deltaSend({
+      manifest, channel: sender,
+      readChunk: async (off, len) => bufSlice(all, off, len),
+    });
+    const recvRes = await recvP;
+    assert(sendRes.ok && recvRes.bytesReceived === 200);
+    assert.deepEqual([...store.map.__lastAssembled], [...all]);
+    console.log("✓ test 6: duplicate MANIFEST ignored mid-transfer");
+  }
+
+  // ── Test 7: wrong-length chunk fails cleanly ──
+  {
+    const { manifest } = manifestFor([bytes(1, 100)], "badlen.bin");
+    const { sender, receiver } = makeChannelPair();
+    const recvP = deltaReceive({ channel: receiver, store: makeStore(), outPath: () => "badlen.bin" });
+    const mBuf = Buffer.concat([Buffer.from([0x10]), Buffer.from(JSON.stringify(manifest))]);
+    sender.send(bufSlice(mBuf, 0, mBuf.byteLength));
+    await new Promise(r => setTimeout(r, 10));
+    const bad = new Uint8Array(5 + 10);
+    bad[0] = 0x12; // idx 0, len 10 != 100
+    receiver.onmessage({ data: bad.buffer });
+    await assert.rejects(recvP, /chunk length mismatch/);
+    console.log("✓ test 7: wrong-length chunk rejected cleanly");
   }
 
   console.log("\nALL DELTA TESTS PASSED");

@@ -47,9 +47,9 @@ const QUEUE_TABLE = process.env.QUEUE_TABLE || "vorp-file-queue";
 const BUCKET = process.env.QUEUE_BUCKET || "vorp-file-queue";
 const PRESTAGE_MAX_BYTES = 250 * 1024 * 1024; // mirrors the Rust cap
 
-// AES-GCM auth tag is 16 bytes, so ciphertext = plaintext + 16. We
-// presign with a small headroom on the declared size.
-const CIPHERTEXT_OVERHEAD = 64;
+// AES-GCM auth tag is 16 bytes; S3 signs Content-Length strictly on presigned PUTs,
+// so the presigned length must match the exact ciphertext size (plaintext + 16).
+const CIPHERTEXT_OVERHEAD = 16;
 
 const s3 = makeS3Client();
 

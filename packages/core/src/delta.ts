@@ -142,15 +142,24 @@ export async function deltaSend(opts: DeltaSendOptions): Promise<DeltaSendResult
 
   return new Promise<DeltaSendResult>((resolve) => {
     let settled = false;
-    const finish = (r: DeltaSendResult) => { if (!settled) { settled = true; resolve(r); } };
+    let haveTimer: ReturnType<typeof setTimeout> | null = null;
+    let ackTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (r: DeltaSendResult) => {
+      if (settled) return;
+      settled = true;
+      if (haveTimer) { clearTimeout(haveTimer); haveTimer = null; }
+      if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+      resolve(r);
+    };
 
-    let haveTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    haveTimer = setTimeout(() => {
       finish({ ok: false, reason: "no-handshake" });
     }, handshakeTimeoutMs);
-    let ackTimer: ReturnType<typeof setTimeout> | null = null;
 
     const totalMissingBytesRef = { v: 0 };
     let sentBytes = 0;
+    let chunksSent = 0;
+    let chunksDeduped = 0;
 
     channel.onmessage = async (ev) => {
       // Already resolved (e.g. handshake timed out and the caller fell back to
@@ -175,7 +184,7 @@ export async function deltaSend(opts: DeltaSendOptions): Promise<DeltaSendResult
         }
 
         const total = manifest.fileSize;
-        const deduped = manifest.chunks.length - missing.length;
+        chunksDeduped = manifest.chunks.length - missing.length;
         totalMissingBytesRef.v = missing.reduce((s, i) => s + manifest.chunks[i].len, 0);
         const dedupedBytes = total - totalMissingBytesRef.v;
 
@@ -195,6 +204,7 @@ export async function deltaSend(opts: DeltaSendOptions): Promise<DeltaSendResult
         }
 
         sentBytes = 0;
+        chunksSent = 0;
         opts.onProgress?.({ bytesDone: dedupedBytes, total, pct: total > 0 ? (dedupedBytes / total) * 100 : 100 });
 
         // Stream each missing chunk. Sequential read+send with a soft
@@ -208,6 +218,7 @@ export async function deltaSend(opts: DeltaSendOptions): Promise<DeltaSendResult
             const bytes = await readChunk(ref.offset, ref.len);
             channel.send(chunkMsg(idx, bytes));
             sentBytes += ref.len;
+            chunksSent++;
             opts.onProgress?.({
               bytesDone: dedupedBytes + sentBytes,
               total,
@@ -224,12 +235,11 @@ export async function deltaSend(opts: DeltaSendOptions): Promise<DeltaSendResult
       }
 
       if (type === MSG_ACK) {
-        if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
         finish({
           ok: true,
           bytesSent: sentBytes,
-          chunksSent: 0,
-          chunksDeduped: 0,
+          chunksSent,
+          chunksDeduped,
         });
         return;
       }
@@ -312,9 +322,16 @@ export function deltaReceive(opts: DeltaReceiveOptions): Promise<DeltaReceiveRes
     };
 
     const onManifest = async (buf: ArrayBuffer) => {
+      if (manifest || settled) return;
+      let parsed: DeltaManifest;
       try {
-        manifest = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 1))) as DeltaManifest;
+        parsed = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 1))) as DeltaManifest;
       } catch { fail("bad manifest"); return; }
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.chunks) ||
+          !Number.isFinite(parsed.fileSize) || parsed.fileSize < 0) {
+        fail("bad manifest"); return;
+      }
+      manifest = parsed;
       const hashes = manifest.chunks.map(c => c.hash);
       let haveFlags: boolean[];
       try { haveFlags = await store.have(hashes); } catch (e) { fail("store.have failed: " + String((e as Error)?.message || e)); return; }
@@ -335,12 +352,14 @@ export function deltaReceive(opts: DeltaReceiveOptions): Promise<DeltaReceiveRes
     };
 
     const onChunk = async (buf: ArrayBuffer) => {
-      if (!manifest) return;
+      if (!manifest || settled) return;
+      if (buf.byteLength < CHUNK_HDR) { fail("truncated chunk"); return; }
       const v = new DataView(buf);
       const idx = v.getUint32(1, false);
       if (!missingSet.has(idx)) return; // dup or already-have
       const ref = manifest.chunks[idx];
       const data = buf.slice(CHUNK_HDR);
+      if (data.byteLength !== ref.len) { fail("chunk length mismatch"); return; }
       missingSet.delete(idx);  // claim it now so a duplicate isn't put twice concurrently
       const put = store.put(ref.hash, data);
       pendingPuts.add(put);
