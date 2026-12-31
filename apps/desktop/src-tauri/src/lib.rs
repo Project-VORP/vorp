@@ -1165,26 +1165,45 @@ fn free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
     if root.as_os_str().is_empty() { return None; }
     query(root.as_os_str())
 }
-#[cfg(not(target_os = "windows"))]
-fn free_disk_bytes(_dir: &std::path::Path) -> Option<u64> { None }
+#[cfg(target_os = "macos")]
+fn ensure_free_space_at(dir: impl rustix::fd::AsFd, needed: u64) -> Result<(), String> {
+    let stat = rustix::fs::fstatvfs(dir)
+        .map_err(|e| format!("Could not check available disk space: {e}"))?;
+    check_free_space(stat.f_bavail.saturating_mul(stat.f_frsize), needed)
+}
 
-/// Err with a user-facing message if `needed` bytes (plus a little OS
-/// headroom) won't fit on the volume holding `dir`. Unknown free space
-/// (non-Windows, query failure) passes — same policy recv_open always had.
+/// Check usable capacity on the volume holding `dir`.
 pub(crate) fn ensure_free_space(dir: &std::path::Path, needed: u64) -> Result<(), String> {
-    if let Some(free) = free_disk_bytes(dir) {
-        let headroom: u64 = 256 * 1024 * 1024;
-        if needed.saturating_add(headroom) > free {
-            return Err(format!(
-                "Not enough disk space: this file needs {} but only {} is free",
-                human_bytes(needed),
-                human_bytes(free)
-            ));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = open_receive_dir(dir).map_err(|e| e.to_string())?;
+        ensure_free_space_at(dir, needed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        free_disk_bytes(dir).map_or(Ok(()), |free| check_free_space(free, needed))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (dir, needed);
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn check_free_space(free: u64, needed: u64) -> Result<(), String> {
+    let headroom = 256 * 1024 * 1024;
+    if needed.saturating_add(headroom) > free {
+        return Err(format!(
+            "Not enough disk space: this file needs {} but only {} is free",
+            human_bytes(needed),
+            human_bytes(free)
+        ));
     }
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn human_bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
