@@ -590,6 +590,34 @@ mod tests {
         assert!(unpack_to(&archive, &dest).is_err());
         assert_eq!(fs::read(dest.join("data")).unwrap(), b"original");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn archive_failure_removes_partial_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/data"), b"received").unwrap();
+        let archive = root.join("archive.vorpfolder");
+        pack_to(&src, &archive).unwrap();
+        let original = fs::read(&archive).unwrap();
+        let mut truncated = original.clone();
+        truncated.push(0);
+        fs::write(&archive, truncated).unwrap();
+
+        let dest = root.join("dest");
+        fs::create_dir_all(dest.join("album")).unwrap();
+        fs::write(dest.join("album/data"), b"original").unwrap();
+        assert!(unpack_in_selected_dir(&archive, &dest, "album").is_err());
+        assert_eq!(fs::read(dest.join("album/data")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+
+        fs::write(&archive, original).unwrap();
+        let (published, count) = unpack_in_selected_dir(&archive, &dest, "album").unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(published, dest.join("album (2)"));
+        assert_eq!(fs::read(published.join("nested/data")).unwrap(), b"received");
     }
 
     #[test]
