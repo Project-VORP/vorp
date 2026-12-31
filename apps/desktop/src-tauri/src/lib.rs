@@ -845,64 +845,191 @@ fn recv_paths() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (std
 }
 static RECV_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Resolve a unique destination path inside ~/VORP, suffixing " (2)", " (3)",
-/// ... if the original name is taken. Mirrors the rule used by save_received_file
-/// and download_to_downloads so naming is consistent across paths.
-///
-/// Accepts file_name with forward-slash subdir separators (e.g.
-/// "Trip2025/raw/IMG.dng") so unzipped folder sends land their files
-/// in the matching subdir. Rejects any segment that would escape ~/VORP
-/// (`..`, absolute paths, embedded backslashes) — the sender controls
-/// this string, so we treat it as untrusted. Collision-suffixing only
-/// applies to the LEAF; the parent subdir is created as-is, so a folder
-/// send merges into an existing same-named folder file-by-file.
-pub fn unique_dest_in_vorp(file_name: &str) -> Result<std::path::PathBuf, String> {
-    let dir = vorp_save_dir()?;
-    // Path-traversal guard. file_name comes from the wire and is untrusted.
+#[cfg(all(test, target_os = "macos"))]
+mod receive_path_tests {
+    use super::*;
+    use std::{fs, io::Write, os::unix::fs::symlink};
+
+    #[test]
+    fn receive_stays_in_selected_directory() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let selected = root.join("chosen");
+        fs::create_dir(&selected).unwrap();
+        let (mut file, path) = create_unique_in_dir(&selected, "album/photo.jpg").unwrap();
+        file.write_all(b"photo").unwrap();
+        assert_eq!(path, selected.join("album/photo.jpg"));
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+
+        for invalid in ["/absolute", "../escape", "a/../escape", "a//empty", "a/./dot", "a\\b"] {
+            assert!(create_unique_in_dir(&selected, invalid).is_err(), "{invalid}");
+        }
+        symlink(&root, selected.join("link")).unwrap();
+        assert!(create_unique_in_dir(&selected, "link/escape").is_err());
+        assert!(!root.join("escape").exists());
+
+        for invalid in ["C:/drive", "a/invalid\0name", "a/trailing."] {
+            assert!(create_unique_in_dir(&selected, invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn receive_collision_preserves_original() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        fs::write(root.join("photo.jpg"), b"original").unwrap();
+        symlink(root.join("missing"), root.join("photo (2).jpg")).unwrap();
+
+        let (mut file, path) = create_unique_in_dir(&root, "photo.jpg").unwrap();
+        file.write_all(b"received").unwrap();
+        assert_eq!(path, root.join("photo (3).jpg"));
+        assert_eq!(fs::read(path).unwrap(), b"received");
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), b"original");
+        assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn macos_receive_rejects_low_disk_space() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        assert!(ensure_free_space(&root, u64::MAX)
+            .unwrap_err()
+            .contains("Not enough disk space"));
+    }
+
+    #[test]
+    fn configured_receive_folder_reports_lost_access() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let setting = root.join("receive-folder.txt");
+        assert_eq!(configured_receive_folder(&setting).unwrap(), None);
+
+        let chosen = root.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        fs::write(&setting, chosen.to_str().unwrap()).unwrap();
+        assert_eq!(configured_receive_folder(&setting).unwrap(), Some(chosen.clone()));
+
+        fs::remove_dir(&chosen).unwrap();
+        assert!(configured_receive_folder(&setting).is_err());
+        assert!(!chosen.exists());
+        symlink(&root, &chosen).unwrap();
+        assert!(configured_receive_folder(&setting).is_err());
+    }
+}
+
+/// Validate sender-provided names, including legacy slash-separated paths.
+fn receive_relative_path(file_name: &str) -> Result<std::path::PathBuf, String> {
     if file_name.is_empty() || file_name.contains('\\') || file_name.starts_with('/') {
         return Err(format!("Invalid file name: {}", file_name));
     }
+    let mut rel = std::path::PathBuf::new();
     for seg in file_name.split('/') {
         if seg.is_empty() || seg == ".." || seg == "." {
             return Err(format!("Invalid file name: {}", file_name));
         }
-    }
-    // Windows-specific escapes the checks above miss: "C:/x" or "C:x" is an
-    // absolute / drive-relative path that `dir.join` would follow straight
-    // out of ~/VORP, "a:b" writes an NTFS alternate stream, and CON/NUL/COM1
-    // open devices. Make every segment a plain, creatable file name.
-    let sanitized: Vec<String> = file_name.split('/').map(sanitize_segment).collect();
-    let sanitized = sanitized.join("/");
-    let rel = std::path::Path::new(&sanitized);
-    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(format!("Invalid file name: {}", file_name));
-    }
-    let parent = rel.parent();
-    let leaf = rel.file_name()
-        .ok_or_else(|| format!("Invalid file name: {}", file_name))?
-        .to_string_lossy()
-        .to_string();
-    let target_dir = match parent {
-        Some(p) if !p.as_os_str().is_empty() => dir.join(p),
-        _ => dir.clone(),
-    };
-    // Create any subfolders the sender included before opening the file.
-    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-
-    let mut dest = target_dir.join(&leaf);
-    if dest.exists() {
-        let stem = std::path::Path::new(&leaf)
-            .file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let ext = std::path::Path::new(&leaf)
-            .extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let mut i = 2;
-        loop {
-            dest = target_dir.join(format!("{} ({}){}", stem, i, ext));
-            if !dest.exists() { break; }
-            i += 1;
+        let safe = sanitize_segment(seg);
+        #[cfg(target_os = "macos")]
+        if safe != seg {
+            return Err(format!("Invalid file name: {}", file_name));
         }
+        rel.push(safe);
     }
-    Ok(dest)
+    Ok(rel)
+}
+
+fn receive_candidate(leaf: &str, attempt: usize) -> std::ffi::OsString {
+    if attempt == 0 {
+        return leaf.into();
+    }
+    let path = std::path::Path::new(leaf);
+    let mut candidate = path.file_stem().unwrap_or_default().to_os_string();
+    candidate.push(format!(" ({})", attempt + 1));
+    if let Some(ext) = path.extension() {
+        candidate.push(".");
+        candidate.push(ext);
+    }
+    candidate
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_dir(path: &std::path::Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::path::Component;
+
+    let relative = path.strip_prefix("/").map_err(|_| rustix::io::Errno::INVAL)?;
+    let mut fd = open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        fd = open_receive_child_dir(&fd, name, false)?;
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_child_dir(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) if create => {
+            match mkdirat(parent, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            openat(parent, name, flags, Mode::empty())
+        }
+        result => result,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn receive_parent_macos(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> Result<(rustix::fd::OwnedFd, std::path::PathBuf, String), String> {
+    let rel = receive_relative_path(file_name)?;
+    let leaf = rel.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Invalid file name: {}", file_name))?;
+    let parent = rel.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let root = open_receive_dir(dir).map_err(|e| e.to_string())?;
+    let fd = open_receive_subdirs(root, parent).map_err(|e| e.to_string())?;
+    Ok((fd, dir.join(parent), leaf.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_subdirs(
+    mut dir: rustix::fd::OwnedFd,
+    relative: &std::path::Path,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        dir = open_receive_child_dir(&dir, name, true)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn create_receive_file_at(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> rustix::io::Result<std::fs::File> {
+    use rustix::fs::{openat, Mode, OFlags};
+
+    openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ).map(std::fs::File::from)
 }
 
 /// Windows device names that can't be used as file names, with or without
@@ -946,15 +1073,32 @@ pub(crate) fn sanitize_segment(seg: &str) -> String {
     s
 }
 
-/// Like `unique_dest_in_vorp`, but also creates the file atomically
-/// (create_new), retrying with the next " (n)" suffix if another receive grabbed
-/// the same name between the existence check and the open. Plain
-/// create+truncate let two concurrent receives of "photo.jpg" write into the
-/// same file and clobber each other.
+/// Create a received file exclusively, suffixing only the leaf on collision.
 pub fn create_unique_in_vorp(file_name: &str) -> Result<(std::fs::File, std::path::PathBuf), String> {
-    for _ in 0..1000 {
-        let dest = unique_dest_in_vorp(file_name)?;
-        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dest) {
+    create_unique_in_dir(&vorp_save_dir()?, file_name)
+}
+
+fn create_unique_in_dir(dir: &std::path::Path, file_name: &str) -> Result<(std::fs::File, std::path::PathBuf), String> {
+    #[cfg(target_os = "macos")]
+    let (parent, target_dir, leaf) = receive_parent_macos(dir, file_name)?;
+    #[cfg(not(target_os = "macos"))]
+    let (target_dir, leaf) = {
+        let rel = receive_relative_path(file_name)?;
+        let leaf = rel.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| format!("Invalid file name: {}", file_name))?;
+        let target_dir = dir.join(rel.parent().unwrap_or_else(|| std::path::Path::new("")));
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        (target_dir, leaf.to_string())
+    };
+
+    for attempt in 0..1000 {
+        let candidate = receive_candidate(&leaf, attempt);
+        let dest = target_dir.join(&candidate);
+        #[cfg(target_os = "macos")]
+        let file = create_receive_file_at(&parent, &candidate).map_err(std::io::Error::from);
+        #[cfg(not(target_os = "macos"))]
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dest);
+        match file {
             Ok(f) => return Ok((f, dest)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
