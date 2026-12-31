@@ -212,7 +212,7 @@ Windows is the supported desktop release. The Apple Silicon CI job compiles and 
 | Transfer sleep prevention | Requests a Windows idle-sleep assertion during active transfers | Unavailable. Transfers can run while the system is awake | No |
 | Shared-terminal viewer | Opens a native console window | Unavailable | No |
 | Shell and notifications | Explorer Quick Send, taskbar badges and interactive toast actions | Receive in the app. Native notifications depend on OS permissions | No |
-| Received-file provenance | Writes Mark of the Web on filesystems that support it | macOS quarantine is pending. Finder reveals folders and files outside the safe-open allowlist | Safe handling is required |
+| Received-file provenance | Writes Mark of the Web on filesystems that support it | macOS writes and verifies quarantine metadata on native receives. Packaged builds and external volumes still need testing. Finder reveals folders and files outside the safe-open allowlist | Safe handling is required |
 | Automatic and manual updates | Uses the official signed Windows update feed | Unavailable until platform artifacts are verified | No |
 
 See [Apple Silicon verification](docs/macos-verification.md) for local results and the remaining Windows interoperability checks.

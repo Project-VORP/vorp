@@ -18,7 +18,7 @@ No minimum supported OS has been established.
 | G1 Native build and launch | PASS | The commands below passed. WKWebView rendered sign-in and both synthetic chat windows. IPC returned the expected unsupported login-item error. The Windows integration flag was absent and the native updater plugin is Windows-only. |
 | G2 Account and presence | BLOCKED | Requires a controlled API and signaling service with two accepted test accounts. Verify login, relaunch, presence, reconnect, expiry, revocation and logout. Check that only one authenticated socket survives. Exercise passkeys and deep links separately. |
 | G3 Transfers | BLOCKED | No real Windows peer. The local channel check below only exercises WKWebView. |
-| G4 Recovery and receive safety | BLOCKED | Local streaming and archive checks passed. Live folder permission revocation, device interruption and retry, session expiry, Finder behavior and quarantine integration remain open. |
+| G4 Recovery and receive safety | BLOCKED | Local streaming and archive checks passed. Live folder permission revocation, device interruption and retry, session expiry, Finder behavior and quarantine on packaged builds and external volumes remain open. |
 | G5 Native lifecycle and optional features | BLOCKED | Deferred until two-device testing passes. Terminal and bridge require separate review. |
 | G6 Distribution | BLOCKED | No packaged install, Developer ID signing, notarization, update selection, rollback or approval for public distribution. Keep Mac updates disabled. |
 
@@ -32,7 +32,7 @@ and fallback routes.
 
 PR #5 at `d2100fa` provides desktop platform gating and unsigned arm64 CI.
 PR #7 is based on #5 and adds receive hardening. Review #5 first. While
-both upstream PRs target `main`, use [the fork comparison](https://github.com/maybemnv/vorp/pull/1)
+both upstream PRs target `main`, use [the fork comparison](https://github.com/maybemnv/vorp/compare/fix/cross-platform-readiness...feat/macos-arm64-port)
 for the port-only diff.
 
 | Plan task | Audit result |
@@ -40,7 +40,7 @@ for the port-only diff.
 | 1. Native baseline | Apple Silicon build and 50 baseline Rust tests passed. Earlier local WKWebView launch evidence covers sign-in rendering, synthetic chat windows, IPC and loopback configuration. Windows baseline remains open. |
 | 2. Account and peer lifecycle | No authenticated two-account run. Login, presence, reconnect, expiry, revocation, logout, passkeys and deep links remain open. |
 | 3. Transfer parity and route selection | Local WKWebView channel and native IPC evidence only. Both directions with a real Windows peer, actual route selection, drag/drop and peer memory measurements remain open. |
-| 4. Receive and recovery | 61 port Rust tests passed, including the named receive regressions. The earlier native IPC run covered colliding names, partial files, nested archives and the 2 GiB hash. Live recovery, permission revocation and macOS quarantine remain open. |
+| 4. Receive and recovery | 61 port Rust tests passed, including the named receive regressions. The earlier native IPC run covered colliding names, partial files, nested archives and the 2 GiB hash. Live recovery, permission revocation and packaged quarantine behavior remain open. |
 | 5–7. Native lifecycle and advanced features | Post-MVP. macOS login items, sleep assertions, notifications, watcher and pre-stage behavior, and the shared terminal/bridge workflow still need implementation or native verification as specified in the plan. |
 | 8. Distribution | Unsigned arm64 CI is configured. Packaged install, signing, notarization, update selection and rollback remain open. |
 
@@ -130,15 +130,37 @@ Use disposable directories. Run the Rust tests filtered by
 and `receive_abort_cleans_partial_output`. Also run the full suite for
 archive extraction, out-of-order writes, free space and open policy.
 
-Inert .command, .sh, .exe and .app fixtures all selected reveal. The current
-Mac download marker left their metadata unchanged. A separate Foundation
-probe on the same volume set and read back quarantine properties on all four
-fixtures. A missing file produced Cocoa errors 4 on write and 260 on read.
-The bundle's nested file retained its original attributes. No fixture ran.
-Before release, integrate marking across receive paths, verify fresh readback
-and surface failures. Confirm behavior on packaged builds and external volumes.
+### Receive follow-up on macOS 27.3
+
+The initial probe selected reveal for inert .command, .sh, .exe and .app
+fixtures and found missing quarantine metadata. At `579c32d`, the native
+suite passed 63 tests, desktop tests passed 48 predictor and 8 integration
+cases, and the desktop build and locked Cargo check passed.
+
+- Foundation writes the VORP download marker and reads it back from a
+  fresh URL. Tests covered an inert app directory, a Unicode script, missing
+  paths, symlinks, direct file writes, streamed publication, the extracted
+  root and a nested file. Three receive tests failed before integration and
+  passed after it. Check Gatekeeper on a packaged build and test external
+  volumes before release.
+- A loopback server returned one byte with a valid HTTP length. The native
+  download previously accepted it for a ten-byte queue item. The test now
+  accepts an announced size of one and rejects ten and zero.
+- Native Inbox Accept and polling share download, extraction and acknowledgment.
+  Tests cover retry after failed extraction and acknowledgment. Checkpoints
+  last for the current session. Restart during acknowledgment or a lost
+  server reply still requires a live recovery test.
 
 ## Two-device run sheet
+
+Run `node tools/macos-transfer-fixtures.mjs generate SOURCE_DIR` with a new
+directory. Send the files under `sizes/` individually and the `nested/`
+folder as an archive. Recreate the same layout in a disposable receiver
+directory and copy the trusted sender's `.macos-transfer-manifest.json`
+into its root. Run `node tools/macos-transfer-fixtures.mjs verify RECEIVED_DIR`.
+Test collisions in a separate directory so the original file and renamed
+copy can be checked independently. Local generation and verification passed
+for all 139 files on Node 22 and 26. A one-byte change failed verification.
 
 Generate zero-filled files with the final byte set to 0x21 for nonempty
 files. Include 128 nested UTF-8 filenames and a pre-existing same-name
