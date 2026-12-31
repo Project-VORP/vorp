@@ -94,3 +94,27 @@ The bundle's nested file retained its original attributes. No fixture ran.
 Before release, integrate marking across receive paths, verify fresh readback
 and surface failures. Confirm behavior on packaged builds and external volumes.
 
+## Two-device run sheet
+
+Generate zero-filled files with the final byte set to 0x21 for nonempty
+files. Include 128 nested UTF-8 filenames and a pre-existing same-name
+file with different content. Compare relative paths and each file's SHA-256
+using `shasum -a 256` and PowerShell `Get-FileHash -Algorithm SHA256`.
+
+| Direction | Bytes per fixture | Route, hashes, elapsed time, memory, final state |
+| --- | --- | --- |
+| Mac → Windows | 0, 102400, 716799, 716800, 716801, 10485760, 104857599, 104857600, 104857601, 1073741824, 2147483648, folder | BLOCKED, no paired run |
+| Windows → Mac | Same set | BLOCKED, no paired run |
+
+Signaling requires a connected socket, an online friend and 1–716800 bytes.
+The offline local outbox accepts up to 104857600 bytes with a source path
+on a native client outside an outbox retry. Record the actual route for each
+run, including warm and cold direct WebRTC, forced TURN, encrypted relay and
+pre-staged release when enabled. Leave any unavailable route blocked.
+
+For each attempt record the gate, both commit and binary hashes, machines,
+OS versions, direction, route, byte count, sender and receiver SHA-256,
+elapsed time, expected and observed UI states, evidence location and
+PASS, FAIL or BLOCKED. Sample baseline and peak resident memory on both
+devices across sizes through 2 GiB. Confirm delivery only after checking
+the final bytes. Keep account details and raw logs local.
