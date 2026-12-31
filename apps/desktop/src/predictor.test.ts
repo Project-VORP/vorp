@@ -10,7 +10,7 @@
 
 import { frameFileText, hashedFileEmb, inferProjectId, onnxTopSuggestion, parseOnnxSidecar, rank, shouldArm, topSuggestion, trainClassifier, type TransferHistoryItem } from "./predictor.ts";
 import { thompsonPick, type PeerStats } from "./transport-stats.ts";
-import { _activeCount, _resetForTests, isRealTransferActive, markRealTransferStart, waitForSpeculativeSlot } from "./prestagePriority.ts";
+import { _activeCount, _resetForTests, isRealTransferActive, markRealTransferStart, prestageAckFromQuery, waitForSpeculativeSlot } from "./prestagePriority.ts";
 
 let passed = 0;
 let failed = 0;
@@ -255,6 +255,20 @@ await (async () => {
     async (_f, rec) => (rec[0] === 1 ? NaN : 0.8));
   check("onnx: NaN scores ignored", nanSafe?.recipientId === "bob");
 })();
+
+// ─── prestageAckFromQuery (no-ACK fallback) ──────────────────────────
+check("prestageAck: sealed + {missing:[]} without assembled stays unconfirmed",
+  prestageAckFromQuery({ missing: [] }, true) === null);
+check("prestageAck: sealed + assembled:true confirms delivery",
+  prestageAckFromQuery({ missing: [], assembled: true }, true)?.ok === true);
+check("prestageAck: sealed + assembled:false stays unconfirmed",
+  prestageAckFromQuery({ missing: [], assembled: false }, true) === null);
+check("prestageAck: legacy plaintext + {missing:[]} keeps compat ok",
+  prestageAckFromQuery({ missing: [] }, false)?.ok === true);
+check("prestageAck: plaintext with missing chunks stays unconfirmed",
+  prestageAckFromQuery({ missing: ["h1"] }, false) === null);
+check("prestageAck: null reply stays unconfirmed",
+  prestageAckFromQuery(null, true) === null);
 
 // ─── Summary ─────────────────────────────────────────────────────────
 console.log(`\npredictor.test.ts: ${passed} passed, ${failed} failed`);

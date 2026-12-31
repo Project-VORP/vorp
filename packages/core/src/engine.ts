@@ -926,7 +926,7 @@ export class EngineReceiver {
   /* ── META ────────────────────────────────────────────────────────────── */
 
   private _onMeta(m: Record<string, unknown>) {
-    if (this._stopped) return;
+    if (this._stopped || this._writerActive) return;
     // META comes off the wire: reject anything whose numbers don't describe a
     // real chunked file, instead of sizing bitsets/buffers from garbage.
     const fileSize = m.fileSize as number, chunkSize = m.chunkSize as number, totalChunks = m.totalChunks as number;
@@ -1047,9 +1047,10 @@ export class EngineReceiver {
     const data  = m.data        as ArrayBuffer;
     // Must describe exactly one of our stripes, or recovery would index past
     // the file (RangeError) or "recover" chunks that don't exist.
+    const expectedParityLen = Math.min(this._meta.chunkSize, this._meta.fileSize - start * this._meta.chunkSize);
     if (start % STRIPE_SIZE !== 0 || start >= this._meta.totalChunks ||
         count !== Math.min(STRIPE_SIZE, this._meta.totalChunks - start) ||
-        data.byteLength !== this._meta.chunkSize) return;
+        data.byteLength !== expectedParityLen) return;
     this._parity.set(Math.floor(start / STRIPE_SIZE), { start, count, data });
     this._tryFec(Math.floor(start / STRIPE_SIZE));
   }

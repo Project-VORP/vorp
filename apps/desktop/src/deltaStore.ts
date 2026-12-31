@@ -102,10 +102,9 @@ export function receiveWithRouting(opts: {
       const t = firstBuf.byteLength >= 1 ? new DataView(firstBuf).getUint8(0) : 0;
 
       if (t === 0x10) {
-        // Delta path. The protocol is single-channel; the other 3 stay
-        // idle for this transfer.
+        // Delta runs on whichever channel carried MANIFEST.
         deltaReceive({
-          channel: channels[0] as unknown as Parameters<typeof deltaReceive>[0]["channel"],
+          channel: sourceCh as unknown as Parameters<typeof deltaReceive>[0]["channel"],
           store: tauriDeltaStore,
           outPath: (m) => joinPath(opts.receiveFolder, m.fileName),
           onProgress: (p) => opts.onProgress?.({ percent: Math.round(p.pct) }),

@@ -1230,35 +1230,50 @@ export class SignalingServer {
 
       // ─── P2P-direct prestage protocol (pure relay between friends) ───
       case "prestage-chunk-query": {
-        const { toUserId, queryId, fileName, fileSize, chunkHashes } = msg;
-        if (!isId(toUserId) || !isId(queryId) || !hashList(chunkHashes) || !optStr(fileName, MAX_NAME_LEN) || !optNum(fileSize)) return;
+        const { toUserId, queryId, fileName, fileSize, chunkHashes, releaseHash } = msg;
+        if (!isId(toUserId) || !isId(queryId) || !hashList(chunkHashes) || !optStr(fileName, MAX_NAME_LEN) || !optNum(fileSize) || !optStr(releaseHash, MAX_HASH_LEN)) return;
         if (!this.checkRateLimit(me)) return;
-        await this.relay(me, toUserId, { type: "prestage-chunk-query", queryId, fromUserId: me, fromUsername: name, fileName, fileSize, chunkHashes });
+        const payload: Record<string, unknown> = { type: "prestage-chunk-query", queryId, fromUserId: me, fromUsername: name, fileName, fileSize, chunkHashes };
+        if (typeof releaseHash === "string" && releaseHash) payload.releaseHash = releaseHash;
+        await this.relay(me, toUserId, payload);
         break;
       }
 
       case "prestage-chunks-needed": {
-        const { toUserId, queryId, missing } = msg;
+        const { toUserId, queryId, missing, assembled } = msg;
         if (!isId(toUserId) || !isId(queryId) || !hashList(missing)) return;
-        await this.relay(me, toUserId, { type: "prestage-chunks-needed", queryId, fromUserId: me, missing });
+        const payload: Record<string, unknown> = { type: "prestage-chunks-needed", queryId, fromUserId: me, missing };
+        if (typeof assembled === "boolean") payload.assembled = assembled;
+        await this.relay(me, toUserId, payload);
         break;
       }
 
       case "prestage-p2p-release": {
-        const { toUserId, releaseId, manifest, fileName, fileSize, mimeType } = msg;
+        const { toUserId, releaseId, manifest, fileName, fileSize, mimeType, hash, enc } = msg;
         if (!isId(toUserId) || !isId(releaseId) || !manifest || !fileName) {
           this.send(ws, { type: "error", message: "prestage-p2p-release: missing fields" });
           return;
         }
+        const validEnc = enc === undefined || enc === null || (
+          typeof enc === "object" && !Array.isArray(enc) &&
+          typeof enc.key === "string" && enc.key.length > 0 && enc.key.length <= 128 &&
+          typeof enc.noncePrefix === "string" && enc.noncePrefix.length > 0 && enc.noncePrefix.length <= 64 &&
+          enc.sealedManifest && typeof enc.sealedManifest === "object" && !Array.isArray(enc.sealedManifest) &&
+          Array.isArray(enc.sealedManifest.chunks) && enc.sealedManifest.chunks.length <= MAX_HASH_LIST &&
+          optStr(enc.sealedManifest.fileName, MAX_NAME_LEN)
+        );
         if (typeof manifest !== "object" || Array.isArray(manifest) ||
             (manifest.chunks !== undefined && (!Array.isArray(manifest.chunks) || manifest.chunks.length > MAX_HASH_LIST)) ||
             !optStr(manifest.fileName, MAX_NAME_LEN) ||
-            !optStr(fileName, MAX_NAME_LEN) || !optStr(mimeType, MAX_MIME_LEN) || !optNum(fileSize)) {
+            !optStr(fileName, MAX_NAME_LEN) || !optStr(mimeType, MAX_MIME_LEN) || !optNum(fileSize) ||
+            !optStr(hash, MAX_HASH_LEN) || !validEnc) {
           this.send(ws, { type: "prestage-p2p-release-failed", releaseId, reason: "invalid" });
           return;
         }
         if (!this.checkRateLimit(me)) { this.send(ws, { type: "prestage-p2p-release-failed", releaseId, reason: "rate-limited" }); return; }
-        const payload = { type: "prestage-p2p-release", releaseId, fromUserId: me, fromUsername: name, manifest, fileName, fileSize, mimeType };
+        const payload: Record<string, unknown> = { type: "prestage-p2p-release", releaseId, fromUserId: me, fromUsername: name, manifest, fileName, fileSize, mimeType };
+        if (typeof hash === "string" && hash) payload.hash = hash;
+        if (enc) payload.enc = enc;
         const st = await this.relay(me, toUserId, payload, { queue: { msgId: `pstg:${me}:${releaseId}`, kind: "flow-request", roomId: null } });
         if (st === "delivered") this.send(ws, { type: "prestage-p2p-release-delivered", releaseId });
         else if (st === "queued" || st === "dup") this.send(ws, { type: "prestage-p2p-release-queued", releaseId });

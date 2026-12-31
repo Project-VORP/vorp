@@ -41,6 +41,26 @@ struct BridgeRequest {
 const MAX_CONNECTIONS: usize = 16;
 static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+struct ActiveGuard;
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn route_kind(request_line: &str) -> Option<&'static str> {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?.split('?').next()?;
+    match (method, path) {
+        ("GET", "/peers") => Some("peers"),
+        ("GET", "/inbox") => Some("inbox"),
+        ("POST", "/send") => Some("send"),
+        ("POST", "/session-share") => Some("session-share"),
+        _ => None,
+    }
+}
+
 fn token_new() -> String {
     // 256 bits straight from the OS CSPRNG. (It used to be a hash of pid +
     // clock — guessable by any local process that knows roughly when VORP
@@ -126,8 +146,8 @@ pub fn start(app: tauri::AppHandle) {
             let app = app.clone();
             let token = token.clone();
             std::thread::spawn(move || {
+                let _guard = ActiveGuard;
                 let _ = handle_conn(stream, &app, &token);
-                ACTIVE.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
@@ -191,15 +211,7 @@ fn handle_conn(mut stream: TcpStream, app: &tauri::AppHandle, token: &str) -> st
     }
     let body = String::from_utf8_lossy(&body[..content_len.min(body.len())]).to_string();
 
-    let kind = if request_line.starts_with("GET /peers") {
-        "peers"
-    } else if request_line.starts_with("GET /inbox") {
-        "inbox"
-    } else if request_line.starts_with("POST /send") {
-        "send"
-    } else if request_line.starts_with("POST /session-share") {
-        "session-share"
-    } else {
+    let Some(kind) = route_kind(request_line) else {
         respond(&mut stream, "404 Not Found", r#"{"ok":false,"error":"unknown endpoint; use GET /peers, GET /inbox, POST /send, or POST /session-share"}"#);
         return Ok(());
     };
@@ -377,5 +389,15 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn route_matching_is_exact() {
+        assert_eq!(route_kind("GET /peers HTTP/1.1"), Some("peers"));
+        assert_eq!(route_kind("GET /inbox?x=1 HTTP/1.1"), Some("inbox"));
+        assert_eq!(route_kind("POST /send HTTP/1.1"), Some("send"));
+        assert_eq!(route_kind("POST /session-share HTTP/1.1"), Some("session-share"));
+        assert_eq!(route_kind("POST /sendfoo HTTP/1.1"), None);
+        assert_eq!(route_kind("GET /send HTTP/1.1"), None);
     }
 }

@@ -25,6 +25,8 @@ jobs:
       - run: pnpm -C packages/core build
       - run: pnpm -C packages/core test
       - run: pnpm -C apps/api exec tsc --noEmit
+      - run: node apps/api/test/prewarm-and-limits.test.mjs
       - run: pnpm -C apps/desktop exec tsc --noEmit
       - run: pnpm -C apps/desktop test
       - run: npx -y -p typescript@5.9.3 tsc --noEmit -p apps/signaling
+      - run: pnpm exec tsx apps/signaling/test/prestage-relay.test.mjs

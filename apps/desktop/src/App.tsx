@@ -5,7 +5,7 @@ import { sendFile, receiveFile, receiveFileStreamed, type ChunkSink } from "@vor
 import { startTransferLog, updateTransferLog, transferDelivered, transferFailed, getTransferLog, clearTransferLog, subscribeTransferLog, formatTransferLog } from "./transferLog";
 import { topSuggestion, trainClassifier, inferProjectId, featurize, shouldArm, onnxTopSuggestion, parseOnnxSidecar, type OnnxSidecar, type ClassifierModel, type TransferHistoryItem } from "./predictor";
 import { candidateKey, logPrediction, logRelease, logPrestage, logEviction, exportSanitizedJson, predictorSummary, subscribePredictorLog, getPredictorLog } from "./predictorLog";
-import { anyRealTransferActive, markRealTransferStart, waitForSpeculativeSlot } from "./prestagePriority";
+import { anyRealTransferActive, markRealTransferStart, prestageAckFromQuery, waitForSpeculativeSlot } from "./prestagePriority";
 import { recordOutcome as recordTransportOutcome, getAllStats as getTransportStats, thompsonPick as transportThompsonPick } from "./transport-stats";
 import { track, identifyUser, resetAnalytics } from "./analytics";
 import { ToggleSwitch } from "./components/ToggleSwitch";
@@ -3526,10 +3526,27 @@ function App() {
   const prestageNegotiate = useCallback(async (
     friendId: string,
     filePath: string,
-  ): Promise<{ manifest: any; missing: string[] }> => {
+  ): Promise<{ manifest: any; missing: string[]; enc: any }> => {
     const { invoke } = await import("@tauri-apps/api/core");
-    const manifest: any = await invoke("chunk_file", { path: filePath });
-    const chunkHashes: string[] = manifest.chunks.map((c: any) => c.hash);
+    const key = new Uint8Array(32);
+    const prefix = new Uint8Array(4);
+    crypto.getRandomValues(key);
+    crypto.getRandomValues(prefix);
+    const keyB64 = btoa(String.fromCharCode(...key));
+    const noncePrefixB64 = btoa(String.fromCharCode(...prefix));
+    const sealedManifest: any = await invoke("p2p_seal_file", {
+      filePath,
+      keyB64,
+      noncePrefixB64,
+    });
+    const chunkHashes: string[] = sealedManifest.chunks.map((c: any) => c.ctHash);
+    const manifest = {
+      fileName: sealedManifest.fileName,
+      fileSize: sealedManifest.fileSize,
+      chunkerVersion: sealedManifest.chunkerVersion,
+      chunks: sealedManifest.chunks.map((c: any) => ({ hash: c.ptHash, offset: c.offset, len: c.ptLen })),
+    };
+    const enc = { key: keyB64, noncePrefix: noncePrefixB64, sealedManifest };
     const ws = flowWsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("signaling WS not connected");
@@ -3556,7 +3573,7 @@ function App() {
       }));
     });
     console.log(`[prestage] negotiate → ${friendId.slice(0, 8)}: ${manifest.fileName} = ${manifest.chunks.length} chunks, ${missing.length} missing (${((1 - missing.length / Math.max(1, manifest.chunks.length)) * 100).toFixed(1)}% dedup)`);
-    return { manifest, missing };
+    return { manifest, missing, enc };
   }, []);
 
   /**
@@ -3659,6 +3676,7 @@ function App() {
     filePath: string,
     manifest: any,
     missing: string[],
+    enc?: any,
   ): Promise<number> => {
     const warm = persistentPeersRef.current.get(friendId);
     if (!warm || warm.state !== "open") throw new Error("no warm channel to friend");
@@ -3675,21 +3693,23 @@ function App() {
     const HIGH_WATER = 64 * 1024 * 1024;
     let pushed = 0;
 
-    for (const chunk of manifest.chunks) {
-      if (!missingSet.has(chunk.hash)) continue;
+    const pushChunks = enc?.sealedManifest?.chunks ?? manifest.chunks;
+    for (const chunk of pushChunks) {
+      const wireHash = enc ? chunk.ctHash : chunk.hash;
+      if (!missingSet.has(wireHash)) continue;
       // Preemption gate: this push is speculative. If a real send to
       // this recipient is in flight (or our channel is backed up),
       // yield until the pipe is free. Per-chunk granularity — no
       // mid-chunk preemption. Keeps wrong guesses from harming real
       // sends, which is the contention metric we're measuring.
       await waitForSpeculativeSlot(friendId, dc);
-      // Read chunk bytes from source file by offset.
-      const resp: any = await invoke("read_file_range", {
-        path: filePath, offset: chunk.offset, len: chunk.len,
-      });
+      // Sealed chunks come from our chunkstore (ciphertext); legacy reads source bytes.
+      const resp: any = enc
+        ? await invoke("chunk_get", { hash: wireHash })
+        : await invoke("read_file_range", { path: filePath, offset: chunk.offset, len: chunk.len });
       const bytes = resp instanceof Uint8Array ? resp : new Uint8Array(resp);
       // Send header.
-      dc.send(JSON.stringify({ type: "chunk", hash: chunk.hash, len: bytes.byteLength }));
+      dc.send(JSON.stringify({ type: "chunk", hash: wireHash, len: bytes.byteLength }));
       // Send body in WebRTC-sized frames with backpressure.
       for (let off = 0; off < bytes.byteLength; off += FRAME) {
         while (dc.bufferedAmount > HIGH_WATER) {
@@ -3715,16 +3735,22 @@ function App() {
     // the push itself; the file just won't be discoverable at release
     // time and the user falls through to the regular send paths.
     try {
-      const fileHash: string = await invoke("prestage_hash_file", { path: filePath });
+      // For sealed pushes, use the hash of the exact bytes sealed into chunks
+      // (never re-read the path, which may have been edited mid-push).
+      const fileHash: string = enc
+        ? String(enc.sealedManifest?.fileHash || "")
+        : await invoke("prestage_hash_file", { path: filePath });
+      if (!fileHash) throw new Error("sealed manifest missing fileHash");
       await invoke("p2p_prestage_record", {
         fileHash,
         manifest,
         mimeType: null,
         chunksPushed: pushed,
+        enc: enc ?? null,
         // Remember who actually got the chunks: a release must only go to them.
         recipientId: friendId,
       });
-      console.log(`[prestage] pushed ${pushed}/${manifest.chunks.length} chunks → ${friendId.slice(0, 8)} (recorded)`);
+      console.log(`[prestage] pushed ${pushed}/${manifest.chunks.length} chunks → ${friendId.slice(0, 8)} (recorded${enc ? ", sealed" : ""})`);
     } catch (e) {
       console.warn("[prestage] push completed but record-save failed:", e);
     }
@@ -3741,8 +3767,8 @@ function App() {
       // One-shot helper: negotiate THEN push. Returns the manifest +
       // count so caller can store it for the eventual release.
       run: async (friendId: string, filePath: string) => {
-        const { manifest, missing } = await prestageNegotiate(friendId, filePath);
-        const pushed = await prestagePush(friendId, filePath, manifest, missing);
+        const { manifest, missing, enc } = await prestageNegotiate(friendId, filePath);
+        const pushed = await prestagePush(friendId, filePath, manifest, missing, enc);
         return { manifest, missing, pushed };
       },
     };
@@ -4722,6 +4748,9 @@ function App() {
         // they're actually online; otherwise fall through (outbox/queue).
         let recipientHasChunks = false;
         let hashes: string[] = [];
+        const sealed = record?.enc?.key && record.enc?.noncePrefix && Array.isArray(record.enc?.sealedManifest?.chunks) && record.enc.sealedManifest.chunks.length > 0
+          ? record.enc
+          : null;
         if (record && flowWsRef.current?.readyState === WebSocket.OPEN && onlineFriendIdsRef.current.has(friendId)) {
           // Release has no ack, so confirm first (one small chunk-query round
           // trip) that the recipient really holds every chunk right now. If
@@ -4729,7 +4758,9 @@ function App() {
           // quickly, use the normal send path instead of reporting "Sent!"
           // for a file they can't assemble.
           const ws = flowWsRef.current;
-          hashes = (record.manifest?.chunks || []).map((c: any) => c.hash);
+          hashes = sealed
+            ? sealed.sealedManifest.chunks.map((c: any) => c.ctHash)
+            : (record.manifest?.chunks || []).map((c: any) => c.hash);
           const queryId = `pq-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           const missing = await new Promise<string[] | null>((resolve) => {
             const to = setTimeout(() => { prestageQueryPendingRef.current.delete(queryId); resolve(null); }, 4000);
@@ -4776,6 +4807,7 @@ function App() {
             fileName: file.name,
             fileSize: file.size,
             mimeType: file.type || record.mimeType,
+            ...(sealed ? { enc: sealed } : {}),
           }));
           let ack = await ackPromise;
           if (!ack) {
@@ -4799,14 +4831,7 @@ function App() {
                   chunkHashes: hashes, releaseHash: fileHash,
                 }));
               });
-              if (reply?.assembled === true) ack = { ok: true };
-              else if (reply && reply.assembled === undefined && reply.missing.length === 0) {
-                // Older VORP on their end: it can't ack or say whether it
-                // saved the file, but it still holds every chunk, so the
-                // release almost certainly worked (the pre-ack behaviour).
-                // Resending would leave them with a duplicate.
-                ack = { ok: true };
-              }
+              ack = prestageAckFromQuery(reply, !!sealed);
             }
           }
           if (!ack || !ack.ok) {
@@ -7468,16 +7493,22 @@ function App() {
                   // fetch them from other online friends before
                   // failing assembly. Common case (everything's
                   // present): mesh-query is skipped entirely.
-                  const allHashes: string[] = manifest.chunks.map((c: any) => c.hash);
+                  const enc = msg.enc?.key && msg.enc?.noncePrefix && Array.isArray(msg.enc?.sealedManifest?.chunks)
+                    ? msg.enc
+                    : null;
+                  const allHashes: string[] = enc
+                    ? enc.sealedManifest.chunks.map((c: any) => c.ctHash)
+                    : manifest.chunks.map((c: any) => c.hash);
                   const present: boolean[] = await invoke("chunks_have", { hashes: allHashes });
                   const missing = allHashes.filter((_, i) => !present[i]);
                   // v0.8.4: compute delta-savings BEFORE mesh fetch so
                   // the stat reflects the AI win, not the recovery
                   // mechanism. "97% of this file was already on the
                   // recipient because we'd been continuously syncing."
-                  const bytesDeduped = (manifest.chunks as any[])
+                  const statChunks: any[] = enc ? enc.sealedManifest.chunks : manifest.chunks;
+                  const bytesDeduped = statChunks
                     .filter((_, i) => present[i])
-                    .reduce((s, c) => s + (c.len || 0), 0);
+                    .reduce((s, c) => s + (c.ptLen ?? c.len ?? 0), 0);
                   const dedupRate = manifest.fileSize > 0 ? bytesDeduped / manifest.fileSize : 0;
                   if (missing.length > 0) {
                     console.log(`[prestage] ${missing.length}/${allHashes.length} chunks missing locally — trying mesh`);
@@ -7530,9 +7561,19 @@ function App() {
                   // unique_dest_in_vorp is enforced by chunk_assemble's
                   // caller. We pass a name; collisions become "name (2)"
                   // etc. via the helper that backs save_received_file.
-                  const outDir = (await invoke<string>("get_receive_folder").catch(() => "")) as string;
-                  const outPath = outDir ? `${outDir.replace(/[\\/]$/, "")}/${fileName}` : fileName;
-                  const savedPath: string = await invoke("chunk_assemble", { manifest, outPath });
+                  let savedPath: string;
+                  if (enc) {
+                    savedPath = await invoke("p2p_unseal_assemble", {
+                      manifest: enc.sealedManifest,
+                      keyB64: enc.key,
+                      noncePrefixB64: enc.noncePrefix,
+                      fileName,
+                    });
+                  } else {
+                    const outDir = (await invoke<string>("get_receive_folder").catch(() => "")) as string;
+                    const outPath = outDir ? `${outDir.replace(/[\\/]$/, "")}/${fileName}` : fileName;
+                    savedPath = await invoke("chunk_assemble", { manifest, outPath });
+                  }
                   sendAck(true);
                   try {
                     await api("/transfers", {

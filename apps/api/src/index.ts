@@ -19,6 +19,8 @@ import contactRouter from "./routes/contact.js";
 import flagsRouter from "./routes/flags.js";
 import healthRouter from "./routes/health.js";
 import appVersionRouter from "./routes/appversion.js";
+import prewarmRouter from "./routes/prewarm.js";
+import adminRouter from "./routes/admin.js";
 import workspacesRouter from "./routes/workspaces.js";
 import { correlationId } from "./middleware/correlationId.js";
 
@@ -40,10 +42,11 @@ app.use(cors({
   },
 }));
 
+// Register larger limits first so Express skips the 32kb default for them.
+app.use(["/workspaces"], express.json({ limit: "15mb" }));
+app.use(["/storage"], express.json({ limit: "1mb" }));
 app.use(express.json({ limit: "32kb" }));
 app.use(correlationId());
-const bigJson = express.json({ limit: "1mb" });
-app.use(["/storage"], bigJson);
 
 // Routes — match the production mount paths (no /api prefix locally).
 // Retired (not mounted): groups, share, upload-links, /signal rooms.
@@ -60,6 +63,8 @@ app.use("/feedback", feedbackRouter);
 app.use("/earlyaccess", earlyAccessRouter);
 app.use("/contact", contactRouter);
 app.use("/flags", flagsRouter);
+app.use("/prewarm", prewarmRouter);
+app.use("/admin", adminRouter);
 app.use("/health", healthRouter);
 app.use("/app-version", appVersionRouter);
 app.use("/workspaces", workspacesRouter);

@@ -138,7 +138,7 @@ fn retain_unexpired(items: &mut Vec<P2pPrestageRecord>, now: u64) -> u32 {
 
 /// Most-recent unexpired record matching file_hash (and, if given, staged
 /// to `recipient_id`).
-fn find_match<'a>(
+pub(crate) fn find_match<'a>(
     items: &'a [P2pPrestageRecord],
     file_hash: &str,
     recipient_id: Option<&str>,
@@ -150,18 +150,28 @@ fn find_match<'a>(
         .max_by_key(|r| r.expires_at)
 }
 
-/// Insert a record, replacing any existing one with the same file_hash.
-/// Idempotent dedup. Recipients the same content was already staged to are
-/// kept (same hash = same bytes, so their chunks are still valid).
+/// Insert a record, replacing any matching existing record.
+/// Plaintext records dedup on file_hash and merge recipient_ids (same hash =
+/// same bytes). Sealed records carry a per-recipient key, so they only replace
+/// an existing sealed record for the same (file_hash, recipient_ids) — staging
+/// to Bob never overwrites Alice's key.
 fn upsert(items: &mut Vec<P2pPrestageRecord>, mut record: P2pPrestageRecord) {
-    for old in items.iter().filter(|r| r.file_hash == record.file_hash && r.enc.is_none() && record.enc.is_none()) {
-        for id in &old.recipient_ids {
-            if !record.recipient_ids.contains(id) {
-                record.recipient_ids.push(id.clone());
+    if record.enc.is_none() {
+        for old in items.iter().filter(|r| r.file_hash == record.file_hash && r.enc.is_none()) {
+            for id in &old.recipient_ids {
+                if !record.recipient_ids.contains(id) {
+                    record.recipient_ids.push(id.clone());
+                }
             }
         }
+        items.retain(|r| !(r.file_hash == record.file_hash && r.enc.is_none()));
+    } else {
+        items.retain(|r| {
+            !(r.file_hash == record.file_hash
+                && r.enc.is_some()
+                && r.recipient_ids == record.recipient_ids)
+        });
     }
-    items.retain(|r| r.file_hash != record.file_hash);
     items.push(record);
 }
 
@@ -329,5 +339,37 @@ mod tests {
         assert_eq!(updated.expires_at, 9999);
         // g untouched.
         assert!(items.iter().any(|r| r.file_hash == "g" && r.expires_at == 1000));
+    }
+
+    #[test]
+    fn sealed_records_keep_separate_keys_per_recipient() {
+        let sealed = |recipient: &str, key: &str, expires_at: u64| {
+            let mut r = rec("h", expires_at);
+            r.recipient_ids = vec![recipient.into()];
+            r.enc = Some(SealEnvelope {
+                key: key.into(),
+                nonce_prefix: "AAAA".into(),
+                sealed_manifest: crate::prestage_seal::SealedManifest {
+                    file_name: "f.bin".into(),
+                    file_size: 0,
+                    chunker_version: 1,
+                    file_hash: None,
+                    chunks: vec![],
+                },
+            });
+            r
+        };
+        let mut items = Vec::new();
+        upsert(&mut items, sealed("alice", "key-alice-1", 2000));
+        upsert(&mut items, sealed("bob", "key-bob-1", 3000));
+        assert_eq!(items.len(), 2);
+        assert_eq!(find_match(&items, "h", Some("alice"), 1000).unwrap().enc.as_ref().unwrap().key, "key-alice-1");
+        assert_eq!(find_match(&items, "h", Some("bob"), 1000).unwrap().enc.as_ref().unwrap().key, "key-bob-1");
+        assert!(find_match(&items, "h", Some("carol"), 1000).is_none());
+        // Re-sealing for alice updates only alice's record.
+        upsert(&mut items, sealed("alice", "key-alice-2", 4000));
+        assert_eq!(items.len(), 2);
+        assert_eq!(find_match(&items, "h", Some("alice"), 1000).unwrap().enc.as_ref().unwrap().key, "key-alice-2");
+        assert_eq!(find_match(&items, "h", Some("bob"), 1000).unwrap().enc.as_ref().unwrap().key, "key-bob-1");
     }
 }
