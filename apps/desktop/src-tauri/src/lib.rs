@@ -708,7 +708,7 @@ async fn download_to_temp(url: String, file_name: String) -> Result<String, Stri
     }
     let dest = std::env::temp_dir().join(sanitize_segment(leaf));
     let file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-    if let Err(e) = stream_url_to_file(&url, file).await {
+    if let Err(e) = stream_url_to_file(&url, file, None).await {
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
@@ -718,12 +718,20 @@ async fn download_to_temp(url: String, file_name: String) -> Result<String, Stri
 
 /// Stream a URL's body into `file` (resuming dropped connections with HTTP
 /// Range), then flush + fsync. Peak memory is one network chunk.
-async fn stream_url_to_file(url: &str, std_file: std::fs::File) -> Result<(), String> {
+async fn stream_url_to_file(url: &str, std_file: std::fs::File, expected_size: Option<u64>) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let mut get = util::ResumableGet::start(url).await?;
     let mut file = tokio::fs::File::from_std(std_file);
+    let mut received = 0u64;
     while let Some(bytes) = get.next_chunk().await? {
+        received += bytes.len() as u64;
+        if expected_size.is_some_and(|size| received > size) {
+            return Err("Download exceeds the announced file size".into());
+        }
         file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    }
+    if expected_size.is_some_and(|size| received != size) {
+        return Err("Download ended before the announced file size".into());
     }
     file.flush().await.map_err(|e| e.to_string())?;
     file.sync_all().await.map_err(|e| e.to_string())?;
@@ -1553,11 +1561,11 @@ impl ReceiveStage {
 /// the current offset with an HTTP Range request (a few attempts) instead of
 /// failing the whole download.
 #[tauri::command]
-async fn download_streamed(url: String, file_name: String) -> Result<String, String> {
+async fn download_streamed(url: String, file_name: String, expected_size: Option<u64>) -> Result<String, String> {
     let (std_file, dest) = create_unique_in_vorp(&file_name)?;
     // On any failure, delete the partial instead of leaving a truncated file
     // in ~/VORP that looks like a finished download.
-    if let Err(e) = stream_url_to_file(&url, std_file).await {
+    if let Err(e) = stream_url_to_file(&url, std_file, expected_size).await {
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
@@ -1572,7 +1580,7 @@ async fn download_streamed(url: String, file_name: String) -> Result<String, Str
 /// used to buffer the whole file in memory on the UI thread with a 30 s cap.
 #[tauri::command]
 async fn download_to_downloads(url: String, file_name: String) -> Result<String, String> {
-    download_streamed(url, file_name).await
+    download_streamed(url, file_name, None).await
 }
 
 /// Read/write the Windows startup registry key so VORP launches on login.
@@ -2326,6 +2334,28 @@ mod tests {
         dir: &tempfile::TempDir, name: &str, expected: u64,
     ) -> (u64, std::path::PathBuf) {
         open_receive_in_dir(&dir.path().canonicalize().unwrap(), name, expected).unwrap()
+    }
+
+    #[test]
+    fn queue_download_checks_announced_size_even_with_valid_http_length() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture", server.local_addr().unwrap());
+        let responder = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").unwrap();
+            }
+        });
+        for expected in [1, 10, 0] {
+            let result = tauri::async_runtime::block_on(stream_url_to_file(
+                &url, tempfile::tempfile().unwrap(), Some(expected),
+            ));
+            assert_eq!(result.is_ok(), expected == 1, "{result:?}");
+        }
+        responder.join().unwrap();
     }
 
     #[test]
