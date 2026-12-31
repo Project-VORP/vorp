@@ -5,7 +5,7 @@ import { sendFile, receiveFile, receiveFileStreamed, type ChunkSink } from "@vor
 import { startTransferLog, updateTransferLog, transferDelivered, transferFailed, getTransferLog, clearTransferLog, subscribeTransferLog, formatTransferLog } from "./transferLog";
 import { topSuggestion, trainClassifier, inferProjectId, featurize, shouldArm, onnxTopSuggestion, parseOnnxSidecar, type OnnxSidecar, type ClassifierModel, type TransferHistoryItem } from "./predictor";
 import { candidateKey, logPrediction, logRelease, logPrestage, logEviction, exportSanitizedJson, predictorSummary, subscribePredictorLog, getPredictorLog } from "./predictorLog";
-import { anyRealTransferActive, markRealTransferStart, waitForSpeculativeSlot } from "./prestagePriority";
+import { anyRealTransferActive, markRealTransferStart, prestageAckFromQuery, waitForSpeculativeSlot } from "./prestagePriority";
 import { recordOutcome as recordTransportOutcome, getAllStats as getTransportStats, thompsonPick as transportThompsonPick } from "./transport-stats";
 import { track, identifyUser, resetAnalytics } from "./analytics";
 import { ToggleSwitch } from "./components/ToggleSwitch";
@@ -4826,14 +4826,7 @@ function App() {
                   chunkHashes: hashes, releaseHash: fileHash,
                 }));
               });
-              if (reply?.assembled === true) ack = { ok: true };
-              else if (reply && reply.assembled === undefined && reply.missing.length === 0) {
-                // Older VORP on their end: it can't ack or say whether it
-                // saved the file, but it still holds every chunk, so the
-                // release almost certainly worked (the pre-ack behaviour).
-                // Resending would leave them with a duplicate.
-                ack = { ok: true };
-              }
+              ack = prestageAckFromQuery(reply, !!sealed);
             }
           }
           if (!ack || !ack.ok) {

@@ -105,3 +105,16 @@ export async function waitForSpeculativeSlot(
     });
   }
 }
+
+/** Interpret the follow-up chunk-query reply after a prestage-ack timeout.
+ *  Sealed releases only count as delivered on explicit assembled:true, because
+ *  an old relay drops enc/hash/releaseHash and { missing: [] } only proves the
+ *  peer holds ciphertext. */
+export function prestageAckFromQuery(
+  reply: { missing: string[]; assembled?: boolean } | null,
+  sealed: boolean,
+): { ok: boolean } | null {
+  if (reply?.assembled === true) return { ok: true };
+  if (!sealed && reply && reply.assembled === undefined && reply.missing.length === 0) return { ok: true };
+  return null;
+}
