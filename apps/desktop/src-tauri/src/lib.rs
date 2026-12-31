@@ -1475,6 +1475,15 @@ impl ReceiveStage {
             Err(e) => Err(e),
         }
     }
+
+    fn discard(&self, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{unlinkat, AtFlags};
+        match Self::check_entry(&self.dir, Self::PARTIAL.as_ref(), file) {
+            Ok(()) => unlinkat(&self.dir, Self::PARTIAL, AtFlags::empty()),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }.and_then(|_| self.remove_dir()).map_err(|e| e.to_string())
+    }
 }
 
 /// Stream-download a URL straight to ~/VORP/<file_name>. Peak memory is one
