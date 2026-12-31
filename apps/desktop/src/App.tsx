@@ -2865,6 +2865,10 @@ function App() {
   // doesn't fire a notification per file (the whole point of grouping).
   const notifiedFolderIdsRef = useRef<Set<string>>(new Set());
   const downloadedQueueIdsRef = useRef<Set<string>>(new Set());
+  // Keep failed archives for an explicit retry, and completed folders for an accept retry.
+  const queueFoldersRef = useRef(new Map<string,
+    { archivePath: string } | NonNullable<Awaited<ReturnType<typeof unpackReceivedFolder>>>
+  >());
   //   downloadingQueueIdsRef — "a download+accept is in flight RIGHT NOW".
   // queue-incoming-notify fires polls at 2/8/20 s on top of the 20 s
   // interval, so multiple loadQueue cycles overlap. Without this guard each
@@ -2878,7 +2882,7 @@ function App() {
   // every loadQueue with the same dot/no-dot setting.
   const trayDotRef = useRef<boolean | null>(null);
 
-  const loadQueue = useCallback(async () => {
+  const loadQueue = useCallback(async (retryQueueId?: string) => {
     try {
       const res = await api("/queue");
       // A transient 5xx must not blank the inbox / clear the tray dot.
@@ -2936,10 +2940,14 @@ function App() {
         }
       }
 
-      // Auto-download anything we haven't already pulled. Items only land
-      // in `downloadedQueueIdsRef` after BOTH `download_streamed` and
-      // `/accept` succeed, so transient failures retry on every poll.
-      const downloadable = items.filter(it => !downloadedQueueIdsRef.current.has(it.queueId) && !downloadingQueueIdsRef.current.has(it.queueId));
+      const queueFolders = queueFoldersRef.current;
+      const downloadable = items.filter(({ queueId }) => {
+        const folder = queueFolders.get(queueId);
+        return (!retryQueueId || retryQueueId === queueId)
+          && !downloadedQueueIdsRef.current.has(queueId)
+          && !downloadingQueueIdsRef.current.has(queueId)
+          && (!folder || "folderName" in folder || retryQueueId === queueId);
+      });
       if (downloadable.length > 0 && IS_TAURI_EARLY) {
         // Claim all of these synchronously — BEFORE the first await — so an
         // overlapping poll computing its own `downloadable` during the
@@ -2973,58 +2981,66 @@ function App() {
               throw new Error(`preview ${previewRes.status}: ${body || previewRes.statusText}`);
             }
             const { previewUrl, fileName, enc } = await previewRes.json();
-            // Three branches:
-            //   - enc.algo === "AES-256-GCM": single-shot prestage
-            //     decrypt (whole ciphertext loaded into memory; only
-            //     used for files ≤ 250 MB).
-            //   - enc.algo === "AES-256-GCM-CHUNKED": v0.8.19 streaming
-            //     queue path. Decrypts one ciphertext chunk at a time;
-            //     peak memory is one chunk regardless of file size.
-            //   - no enc: legacy unencrypted queue upload (raw bytes
-            //     on S3 with bucket-level encryption only). Stream
-            //     straight to disk.
-            //   - enc with unrecognized algo: refuse so an old build
-            //     never silently saves ciphertext as plaintext.
-            let savedPath = "";
-            if (enc && enc.algo === "AES-256-GCM" && enc.key && enc.nonce) {
-              updateTransferLog(logId, { path: "prestage", stage: "decrypting prestaged file" });
-              savedPath = await invoke<string>("prestage_download_decrypt", {
-                url: previewUrl,
-                fileName,
-                encKeyB64: enc.key,
-                nonceB64: enc.nonce,
-              });
-            } else if (enc && enc.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
-              updateTransferLog(logId, { path: "queue", stage: "streaming + decrypting" });
-              savedPath = await invoke<string>("queue_download_decrypt_streaming", {
-                url: previewUrl,
-                fileName,
-                keyB64: enc.key,
-                noncePrefixB64: enc.noncePrefix,
-                chunkPlainSize: enc.chunkPlainSize,
-                // Lets the decryptor reject a download cut short at a chunk boundary.
-                expectedSize: item.fileSize > 0 ? item.fileSize : null,
-              });
-            } else if (enc) {
-              throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
-            } else {
-              savedPath = await invoke<string>("download_streamed", { url: previewUrl, fileName });
+            const previous = queueFolders.get(item.queueId);
+            let unpackedQ = previous && "folderName" in previous ? previous : null;
+            if (!unpackedQ) {
+              let savedPath = previous && "archivePath" in previous ? previous.archivePath : "";
+              if (!savedPath) {
+                // Three branches:
+                //   - enc.algo === "AES-256-GCM": single-shot prestage
+                //     decrypt (whole ciphertext loaded into memory; only
+                //     used for files ≤ 250 MB).
+                //   - enc.algo === "AES-256-GCM-CHUNKED": v0.8.19 streaming
+                //     queue path. Decrypts one ciphertext chunk at a time;
+                //     peak memory is one chunk regardless of file size.
+                //   - no enc: legacy unencrypted queue upload (raw bytes
+                //     on S3 with bucket-level encryption only). Stream
+                //     straight to disk.
+                //   - enc with unrecognized algo: refuse so an old build
+                //     never silently saves ciphertext as plaintext.
+                if (enc && enc.algo === "AES-256-GCM" && enc.key && enc.nonce) {
+                  updateTransferLog(logId, { path: "prestage", stage: "decrypting prestaged file" });
+                  savedPath = await invoke<string>("prestage_download_decrypt", {
+                    url: previewUrl,
+                    fileName,
+                    encKeyB64: enc.key,
+                    nonceB64: enc.nonce,
+                  });
+                } else if (enc && enc.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
+                  updateTransferLog(logId, { path: "queue", stage: "streaming + decrypting" });
+                  savedPath = await invoke<string>("queue_download_decrypt_streaming", {
+                    url: previewUrl,
+                    fileName,
+                    keyB64: enc.key,
+                    noncePrefixB64: enc.noncePrefix,
+                    chunkPlainSize: enc.chunkPlainSize,
+                    // Lets the decryptor reject a download cut short at a chunk boundary.
+                    expectedSize: item.fileSize > 0 ? item.fileSize : null,
+                  });
+                } else if (enc) {
+                  throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
+                } else {
+                  savedPath = await invoke<string>("download_streamed", { url: previewUrl, fileName });
+                }
+              }
+              try {
+                unpackedQ = await unpackReceivedFolder(savedPath, fileName);
+              } catch (error) {
+                queueFolders.set(item.queueId, { archivePath: savedPath });
+                throw error;
+              }
+              if (unpackedQ) queueFolders.set(item.queueId, unpackedQ);
             }
-            // Server-side: drop the queue row + S3 object. If /accept
-            // fails we don't mark downloaded — next poll will re-download
-            // (writing a "(2)" suffix variant) and try accept again.
-            // Wasteful in that edge case but self-healing.
+            // Acknowledge only after any archive has been extracted.
             const acceptRes = await api(`/queue/${item.queueId}/accept`, { method: "POST" });
             if (!acceptRes.ok) {
               const body = await acceptRes.text().catch(() => "");
               throw new Error(`accept ${acceptRes.status}: ${body || acceptRes.statusText}`);
             }
             downloadedQueueIdsRef.current.add(item.queueId);
+            queueFolders.delete(item.queueId);
             transferDelivered(logId, { path: enc ? "prestage" : "queue" });
             emitReceiveState(senderId, item.queueId, "done", 100, `Got ${fileName}`, fileName, item.fileSize);
-            // Packed folder arriving via the queue (big archive / offline
-            // recipient): unpack into a tree, then announce once.
-            const unpackedQ = await unpackReceivedFolder(savedPath, fileName);
             if (unpackedQ) {
               if (!isFirstLoad) notify("VORP", `Got ${unpackedQ.folderName} (${unpackedQ.fileCount} file${unpackedQ.fileCount === 1 ? "" : "s"}) from ${item.senderUsername}`);
             } else if (item.folderId) {
@@ -3039,11 +3055,10 @@ function App() {
           } catch (e) {
             transferFailed(logId, "queue download", e);
             emitReceiveState(senderId, item.queueId, "error", 0, `Couldn't receive ${item.fileName}`, item.fileName, item.fileSize);
-            console.warn(`[queue] download failed for "${item.fileName}" (queueId=${item.queueId}), will retry next poll:`, e);
+            const folder = queueFolders.get(item.queueId);
+            if (folder && "archivePath" in folder) showToast(`Couldn't receive ${item.fileName}`);
+            console.warn(`[queue] receive failed for "${item.fileName}" (queueId=${item.queueId}):`, e);
           } finally {
-            // Release the in-flight claim. Successful items are also in
-            // downloadedQueueIdsRef so they won't be retried; failed ones
-            // become eligible again on the next poll (self-healing).
             downloadingQueueIdsRef.current.delete(item.queueId);
           }
         }));
@@ -4311,6 +4326,7 @@ function App() {
     notifiedQueueIdsRef.current.clear();
     notifiedFolderIdsRef.current.clear();
     downloadedQueueIdsRef.current.clear();
+    queueFoldersRef.current = new Map();
     queueFirstLoadRef.current = true;
     trayDotRef.current = null;
     if (IS_TAURI_EARLY) {
@@ -5917,10 +5933,12 @@ function App() {
   sendDroppedPathToFriendRef.current = sendDroppedPathToFriend;
 
   // ---- Inbox ----
-  // /accept returns a presigned download URL AND deletes the queue row
-  // server-side. downloadBlob writes into ~/VORP/ via vorp_save_dir().
-  // No cloud-vault round-trip — that flow was removed in v0.6.27.
   const handleQueueAccept = async (queueId: string) => {
+    const item = queueItems.find(item => item.queueId === queueId);
+    if (IS_TAURI_EARLY && (queueFoldersRef.current.has(queueId) || (item && isFolderArchive(item.fileName)))) {
+      await loadQueue(queueId);
+      return;
+    }
     try {
       const res = await api(`/queue/${queueId}/accept`, { method: "POST" });
       const data = await res.json();
@@ -5935,7 +5953,8 @@ function App() {
   };
 
   const handleQueueDecline = async (queueId: string) => {
-    await api(`/queue/${queueId}/decline`, { method: "POST" });
+    const res = await api(`/queue/${queueId}/decline`, { method: "POST" });
+    if (res.ok) queueFoldersRef.current.delete(queueId);
     loadQueue();
   };
 
@@ -8905,7 +8924,7 @@ function App() {
                 ))}
                 </div>
               )}
-              <button className="btn btn-ghost" onClick={loadQueue} style={{ marginTop: 8, width: "100%" }}>Refresh</button>
+              <button className="btn btn-ghost" onClick={() => void loadQueue()} style={{ marginTop: 8, width: "100%" }}>Refresh</button>
             </div>
           </main>
       );
