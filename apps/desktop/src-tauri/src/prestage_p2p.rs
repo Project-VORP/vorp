@@ -138,7 +138,7 @@ fn retain_unexpired(items: &mut Vec<P2pPrestageRecord>, now: u64) -> u32 {
 
 /// Most-recent unexpired record matching file_hash (and, if given, staged
 /// to `recipient_id`).
-fn find_match<'a>(
+pub(crate) fn find_match<'a>(
     items: &'a [P2pPrestageRecord],
     file_hash: &str,
     recipient_id: Option<&str>,
@@ -353,6 +353,7 @@ mod tests {
                     file_name: "f.bin".into(),
                     file_size: 0,
                     chunker_version: 1,
+                    file_hash: None,
                     chunks: vec![],
                 },
             });

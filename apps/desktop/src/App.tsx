@@ -3735,7 +3735,12 @@ function App() {
     // the push itself; the file just won't be discoverable at release
     // time and the user falls through to the regular send paths.
     try {
-      const fileHash: string = await invoke("prestage_hash_file", { path: filePath });
+      // For sealed pushes, use the hash of the exact bytes sealed into chunks
+      // (never re-read the path, which may have been edited mid-push).
+      const fileHash: string = enc
+        ? String(enc.sealedManifest?.fileHash || "")
+        : await invoke("prestage_hash_file", { path: filePath });
+      if (!fileHash) throw new Error("sealed manifest missing fileHash");
       await invoke("p2p_prestage_record", {
         fileHash,
         manifest,
@@ -7562,6 +7567,7 @@ function App() {
                       manifest: enc.sealedManifest,
                       keyB64: enc.key,
                       noncePrefixB64: enc.noncePrefix,
+                      fileName,
                     });
                   } else {
                     const outDir = (await invoke<string>("get_receive_folder").catch(() => "")) as string;

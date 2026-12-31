@@ -68,6 +68,11 @@ pub struct SealedManifest {
     pub file_name: String,
     pub file_size: u64,
     pub chunker_version: u32,
+    /// blake3 of the exact plaintext bytes sealed into `chunks`, computed
+    /// during sealing so the caller never re-hashes a path that may have
+    /// been edited mid-push. Optional for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
     pub chunks: Vec<SealedChunk>,
 }
 
@@ -117,11 +122,13 @@ pub fn p2p_seal_file(
         crate::chunker::chunk_reader(std::io::BufReader::new(meta_file), file_name.clone(), size)?;
 
     let mut file = std::fs::File::open(&file_path).map_err(|e| e.to_string())?;
+    let mut hasher = blake3::Hasher::new();
     let mut sealed = Vec::with_capacity(manifest.chunks.len());
     for (i, c) in manifest.chunks.iter().enumerate() {
         file.seek(SeekFrom::Start(c.offset)).map_err(|e| e.to_string())?;
         let mut pt = vec![0u8; c.len as usize];
         file.read_exact(&mut pt).map_err(|e| e.to_string())?;
+        hasher.update(&pt);
 
         let nonce = crate::queue_crypto::build_nonce(&prefix, i as u64)?;
         let ct = cipher
@@ -143,6 +150,7 @@ pub fn p2p_seal_file(
         file_name,
         file_size: size,
         chunker_version: manifest.chunker_version,
+        file_hash: Some(hasher.finalize().to_hex().to_string()),
         chunks: sealed,
     })
 }
@@ -158,6 +166,7 @@ pub fn p2p_unseal_assemble(
     manifest: SealedManifest,
     key_b64: String,
     nonce_prefix_b64: String,
+    file_name: Option<String>,
 ) -> Result<String, String> {
     use std::io::{Seek, SeekFrom, Write};
 
@@ -180,8 +189,13 @@ pub fn p2p_unseal_assemble(
         ));
     }
 
-    // Atomic create: never truncate a file another receive just claimed.
-    let (file, dest) = crate::create_unique_in_vorp(&manifest.file_name)?;
+    // Prefer the release filename (file may have been renamed without changing
+    // content/hash), still through the same validated unique-name helper.
+    let out_name = file_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&manifest.file_name);
+    let (file, dest) = crate::create_unique_in_vorp(out_name)?;
 
     let inner = move || -> Result<(), String> {
         let mut file = file;
@@ -267,7 +281,7 @@ mod tests {
         assert!(manifest.chunks.len() >= 2, "expected multiple chunks, got {}", manifest.chunks.len());
         assert_eq!(manifest.file_size, original.len() as u64);
 
-        let saved = p2p_unseal_assemble(manifest, key, prefix).expect("unseal");
+        let saved = p2p_unseal_assemble(manifest, key, prefix, None).expect("unseal");
         let mut got = Vec::new();
         std::fs::File::open(&saved).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got.len(), original.len(), "assembled size mismatch");
@@ -290,7 +304,7 @@ mod tests {
             .expect("seal");
 
         let wrong_key = B64.encode([9u8; 32]);
-        let res = p2p_unseal_assemble(manifest, wrong_key, prefix);
+        let res = p2p_unseal_assemble(manifest, wrong_key, prefix, None);
         assert!(res.is_err(), "unseal with wrong key must fail, got {res:?}");
         assert!(res.unwrap_err().contains("decrypt"), "should fail at decrypt (GCM tag)");
 
@@ -312,7 +326,7 @@ mod tests {
         let last = manifest.chunks.last_mut().unwrap();
         last.ct_hash = "0".repeat(64);
 
-        let res = p2p_unseal_assemble(manifest, key, prefix);
+        let res = p2p_unseal_assemble(manifest, key, prefix, None);
         assert!(res.is_err(), "unseal with a missing chunk must fail");
         assert!(res.unwrap_err().contains("missing from store"));
 
@@ -333,18 +347,88 @@ mod tests {
 
         let mut far = manifest.clone();
         far.chunks.last_mut().unwrap().offset = 1u64 << 40;
-        let err = p2p_unseal_assemble(far, key.clone(), prefix.clone()).unwrap_err();
+        let err = p2p_unseal_assemble(far, key.clone(), prefix.clone(), None).unwrap_err();
         assert!(err.contains("contiguous"), "{err}");
 
         let mut short = manifest.clone();
         short.file_size += 1;
-        let err = p2p_unseal_assemble(short, key.clone(), prefix.clone()).unwrap_err();
+        let err = p2p_unseal_assemble(short, key.clone(), prefix.clone(), None).unwrap_err();
         assert!(err.contains("file size"), "{err}");
 
         let mut huge = manifest;
         huge.file_size = u64::MAX;
-        assert!(p2p_unseal_assemble(huge, key, prefix).is_err());
+        assert!(p2p_unseal_assemble(huge, key, prefix, None).is_err());
 
         let _ = std::fs::remove_file(&src);
+    }
+
+    /// Replacing the source path with a same-size edit after sealing must not
+    /// bind version B's lookup hash to version A's sealed chunks.
+    #[test]
+    fn seal_file_hash_matches_sealed_bytes_after_same_size_edit() {
+        let ver_a = make_buffer();
+        let mut ver_b = ver_a.clone();
+        ver_b[0] ^= 0xFF;
+        assert_eq!(ver_a.len(), ver_b.len());
+        let src = write_temp(&ver_a);
+        let (key, prefix) = key_prefix();
+
+        let sealed = p2p_seal_file(src.to_string_lossy().to_string(), key.clone(), prefix.clone())
+            .expect("seal");
+        let sealed_hash = sealed.file_hash.clone().expect("file_hash set");
+        assert_eq!(sealed_hash, blake3::hash(&ver_a).to_hex().to_string());
+
+        // Overwrite the source with same-size version B before recording.
+        std::fs::write(&src, &ver_b).unwrap();
+        let hash_b = blake3::hash(&ver_b).to_hex().to_string();
+        assert_ne!(sealed_hash, hash_b);
+
+        let rec = crate::prestage_p2p::P2pPrestageRecord {
+            file_hash: sealed_hash.clone(),
+            manifest: crate::chunker::Manifest {
+                file_name: sealed.file_name.clone(),
+                file_size: sealed.file_size,
+                chunker_version: sealed.chunker_version,
+                chunks: vec![],
+            },
+            mime_type: "application/octet-stream".into(),
+            chunks_pushed: 0,
+            chunks_total: 0,
+            expires_at: 2000,
+            enc: Some(crate::prestage_p2p::SealEnvelope {
+                key,
+                nonce_prefix: prefix,
+                sealed_manifest: sealed,
+            }),
+            recipient_ids: vec!["alice".into()],
+        };
+        assert!(crate::prestage_p2p::find_match(&[rec.clone()], &hash_b, Some("alice"), 1000).is_none());
+        assert!(crate::prestage_p2p::find_match(&[rec], &sealed_hash, Some("alice"), 1000).is_some());
+
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// Renaming a staged file before sending must save under the release name.
+    #[test]
+    fn unseal_uses_release_file_name_when_given() {
+        let original = make_buffer();
+        let src = write_temp(&original);
+        let (key, prefix) = key_prefix();
+
+        let mut manifest = p2p_seal_file(src.to_string_lossy().to_string(), key.clone(), prefix.clone())
+            .expect("seal");
+        manifest.file_name = "draft.pdf".into();
+
+        let saved = p2p_unseal_assemble(manifest, key, prefix, Some("final.pdf".into()))
+            .expect("unseal");
+        let saved_name = std::path::Path::new(&saved)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(saved_name.starts_with("final") && saved_name.ends_with(".pdf"), "got {saved_name}");
+        assert_eq!(std::fs::read(&saved).unwrap(), original);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&saved);
     }
 }
