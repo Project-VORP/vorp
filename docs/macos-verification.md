@@ -22,6 +22,50 @@ No minimum supported OS has been established.
 | G5 Native lifecycle and optional features | BLOCKED | Deferred until two-device testing passes. Terminal and bridge require separate review. |
 | G6 Distribution | BLOCKED | No packaged install, Developer ID signing, notarization, update selection, rollback or approval for public distribution. Keep Mac updates disabled. |
 
+## PR and implementation plan audit
+
+The user story runs from choosing a file or folder for an accepted friend,
+through the API and signaling service, to the receiver publishing the expected
+bytes and both clients showing the outcome. A local IPC receive proves the
+disk boundary. It does not exercise an authenticated sender or the signaling
+and fallback routes.
+
+PR #5 at `d2100fa` provides desktop platform gating and unsigned arm64 CI.
+PR #7 is based on #5 and adds receive hardening. Review #5 first. While
+both upstream PRs target `main`, use [the fork comparison](https://github.com/maybemnv/vorp/pull/1)
+for the port-only diff.
+
+| Plan task | Audit result |
+| --- | --- |
+| 1. Native baseline | Apple Silicon build and 50 baseline Rust tests passed. Earlier local WKWebView launch evidence covers sign-in rendering, synthetic chat windows, IPC and loopback configuration. Windows baseline remains open. |
+| 2. Account and peer lifecycle | No authenticated two-account run. Login, presence, reconnect, expiry, revocation, logout, passkeys and deep links remain open. |
+| 3. Transfer parity and route selection | Local WKWebView channel and native IPC evidence only. Both directions with a real Windows peer, actual route selection, drag/drop and peer memory measurements remain open. |
+| 4. Receive and recovery | 61 port Rust tests passed, including the named receive regressions. The earlier native IPC run covered colliding names, partial files, nested archives and the 2 GiB hash. Live recovery, permission revocation and macOS quarantine remain open. |
+| 5–7. Native lifecycle and advanced features | Post-MVP. macOS login items, sleep assertions, notifications, watcher and pre-stage behavior, and the shared terminal/bridge workflow still need implementation or native verification as specified in the plan. |
+| 8. Distribution | Unsigned arm64 CI is configured. Packaged install, signing, notarization, update selection and rollback remain open. |
+
+### Fresh checks on Apple Silicon
+
+- PR #5: 50 Rust library tests passed at `d2100fa`.
+- PR #7: at the audited head `a643bdc` plus the delta fixture correction,
+  frozen installation, core and desktop builds, desktop tests, TypeScript
+  checks for desktop/API/signaling, and locked Cargo check passed. The native
+  Rust library suite passed 61 tests at `a643bdc`.
+- The delta fixture failed on Node 26.15.1 before the correction. It sliced a
+  pooled Buffer's backing allocation without its byte offset. After applying
+  the offset, the complete core suite passed on Node 22.24.0 and Node 26.15.1.
+  This correction changes test data only.
+- In a fresh Chrome context with nonlocal requests blocked, the dev
+  `/app.html` redirected to `/` on the unauthenticated web path. This checkout
+  has no landing `index.html`, so that route returned 404. Use the native
+  app for sign-in verification. No authenticated API or data result was
+  observed during this audit.
+
+**Gate verdict:** Apple Silicon build and local receive checks pass within
+their tested scope. The port remains below the MVP gate until the Windows
+baseline, authenticated peer flow, real transfers and live safety checks
+pass. Public distribution remains blocked separately.
+
 ## Reproduce the build
 
 Run from the repository root on Apple Silicon. The loopback addresses below
