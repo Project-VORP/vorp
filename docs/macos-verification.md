@@ -44,3 +44,53 @@ pnpm -C apps/desktop test:rust
 cargo test --locked --lib --manifest-path apps/desktop/src-tauri/Cargo.toml
 pnpm -C apps/desktop tauri dev
 ```
+
+The baseline debug binary had SHA-256
+`133014feae2360e237f13022b996fc894dc1871a7a96fab9f37a750981b0f344`.
+A local development probe in the same binary checked both endpoint values,
+opened both chat windows through IPC and confirmed that each rendered the
+fixture name. Two local peer connections with no ICE servers transferred
+32 × 16,384 bytes on an unordered channel with zero retransmissions.
+The queue reached 524,288 bytes and fired `bufferedamountlow` at a 65,536-byte
+threshold. Web Crypto returned a 32-byte SHA-256 digest. The passkey API was
+present. Credential use and drag and drop still require interactive checks.
+
+## Receive checks
+
+On the port branch, the full Rust suite passed 61 tests. Before the fix,
+eight new assertions reproduced failures involving incomplete receives,
+changed destinations, collisions, disk space, and archive extraction.
+Native IPC confirmed that the baseline accepted a one-byte write for an
+announced ten-byte receive. The patched build rejected it and removed the
+staging output.
+
+Both the default and a user-selected directory passed native IPC checks.
+The original collision file survived, the 0-byte and 102400-byte files
+matched, abort left no partial output, and all 128 nested Unicode file
+hashes matched. A truncated archive and an oversized disk allocation were
+rejected. The archive failure regression also verifies that an extraction
+error reaches the receiver and leaves the original archive available.
+
+Two baseline 2 GiB local IPC runs stalled at 1165754368 and 1183318016
+bytes. Changing the Mac window policy to throttle inactive WebViews let a
+baseline build finish in an isolated run. The patched debug binary
+(SHA-256 `3de3bf9e8977a8ab2ba92d9766f41ceff3316b0d2e874d2890f951a8c857f8f8`)
+also completed the receive in 5.575 seconds with the expected SHA-256
+`0d6720ee604b674dc80514a9b6e539a17321af8b7b634a65240042d2aa3dfc8c`.
+Its native host RSS was 114224 KiB before the 2 GiB case and peaked at
+114848 KiB during that case. These are local IPC results. End-to-end
+memory on both peers and the WebKit subprocess still need measurement.
+
+Use disposable directories. Run the Rust tests filtered by
+`receive_stays_in_selected_directory`, `receive_collision_preserves_original`
+and `receive_abort_cleans_partial_output`. Also run the full suite for
+archive extraction, out-of-order writes, free space and open policy.
+
+Inert .command, .sh, .exe and .app fixtures all selected reveal. The current
+Mac download marker left their metadata unchanged. A separate Foundation
+probe on the same volume set and read back quarantine properties on all four
+fixtures. A missing file produced Cocoa errors 4 on write and 260 on read.
+The bundle's nested file retained its original attributes. No fixture ran.
+Before release, integrate marking across receive paths, verify fresh readback
+and surface failures. Confirm behavior on packaged builds and external volumes.
+
