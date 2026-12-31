@@ -291,6 +291,7 @@ function makeTauriRecvSink(): AbortableSink {
     async close() {
       const invoke = await getInvoke();
       await invoke("recv_close", { handleId });
+      opened = false;
       return savedPath;
     },
     // Tear down a receive that stalled or duplicated, deleting the
@@ -7177,18 +7178,18 @@ function App() {
                 const dataB64 = msg.dataB64 as string | undefined;
                 if (!fileName || !dataB64) return;
                 const logId = startTransferLog({ direction: "receive", peer: fromUsername, fileName, fileSize, path: "small-file-ws", stage: "decoding small-file" });
+                const sink = IS_TAURI_EARLY ? makeTauriRecvSink() : null;
                 try {
                   const binStr = atob(dataB64);
                   const bytes = new Uint8Array(binStr.length);
                   for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
                   let smallSavedPath = "";
-                  if (IS_TAURI_EARLY) {
-                    const sink = makeTauriRecvSink();
+                  if (sink) {
                     await sink.setup({ fileName, fileSize: fileSize || bytes.byteLength, totalChunks: 1, chunkSize: bytes.byteLength });
                     await sink.write(0, bytes.buffer);
-                    await sink.close();
-                    smallSavedPath = sink.savedPath;
+                    smallSavedPath = await sink.close();
                   }
+                  const unpackedS = sink ? await unpackReceivedFolder(smallSavedPath, fileName) : null;
                   try {
                     if (fromUserId) {
                       await api("/transfers", {
@@ -7203,8 +7204,6 @@ function App() {
                       loadHistory();
                     }
                   } catch {}
-                  // A tiny folder archive can ride this fast-path too — unpack it.
-                  const unpackedS = await unpackReceivedFolder(smallSavedPath, fileName);
                   if (unpackedS) {
                     notify("VORP", `Got ${unpackedS.folderName} (${unpackedS.fileCount} file${unpackedS.fileCount === 1 ? "" : "s"}) from ${fromUsername}`);
                   } else {
@@ -7214,7 +7213,9 @@ function App() {
                   transferDelivered(logId, { path: "small-file-ws" });
                   console.log(`[small-file-ws] received ${fileName} (${bytes.byteLength}B) from ${fromUsername}`);
                 } catch (e) {
+                  await sink?.abort();
                   transferFailed(logId, "small-file-ws receive", e);
+                  showToast(`Couldn't receive ${fileName}`);
                   console.warn("[small-file-ws] receive failed:", e);
                 }
               })();
