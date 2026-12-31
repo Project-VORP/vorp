@@ -43,3 +43,31 @@ export async function unpackReceivedFolder(
   try { await invoke("remove_temp_archive", { path: archivePath }); } catch {}
   return { folderName, fileCount };
 }
+
+type SavedQueueFile = { path: string; fileName: string; encrypted: boolean };
+export type QueueReceiveState = SavedQueueFile & (
+  | { status: "saved" }
+  | { status: "ready"; folder: Awaited<ReturnType<typeof unpackReceivedFolder>> }
+);
+
+export async function receiveQueuedFile(
+  pending: Map<string, QueueReceiveState>,
+  queueId: string,
+  download: () => Promise<SavedQueueFile>,
+  unpack: typeof unpackReceivedFolder,
+  acknowledge: () => Promise<void>,
+) {
+  let saved = pending.get(queueId);
+  if (!saved) {
+    saved = { ...await download(), status: "saved" };
+    pending.set(queueId, saved);
+  }
+  if (saved.status === "saved") {
+    const folder = await unpack(saved.path, saved.fileName);
+    saved = { ...saved, status: "ready", folder };
+    pending.set(queueId, saved);
+  }
+  await acknowledge();
+  pending.delete(queueId);
+  return saved;
+}

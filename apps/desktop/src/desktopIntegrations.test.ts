@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { seedStartup, transferSleepInhibition, unpackReceivedFolder } from "./desktopIntegrations.ts";
+import { receiveQueuedFile, seedStartup, transferSleepInhibition, unpackReceivedFolder, type QueueReceiveState } from "./desktopIntegrations.ts";
 
 test("only successful, supported startup registration is recorded", async () => {
   const data = new Map([["vorp_startup_seeded", "1"]]);
@@ -77,4 +77,55 @@ test("a rejected folder extraction rejects the receive and keeps the archive", a
     (error: unknown) => error === failure,
   );
   assert.deepEqual(commands, ["unpack_folder"]);
+});
+
+for (const fileName of ["notes.txt", "photos.vorpfolder"]) {
+  test(`a failed queue acknowledgment retries without saving ${fileName} again`, async () => {
+    const pending = new Map<string, QueueReceiveState>();
+    const calls: string[] = [];
+    let rejectAck = true;
+    const folder = fileName === "photos.vorpfolder" ? { folderName: "photos", fileCount: 2 } : null;
+    const receive = () => receiveQueuedFile(pending, "item", async () => {
+      calls.push("download");
+      return { path: `/receive/${fileName}`, fileName, encrypted: true };
+    }, async () => {
+      calls.push("finish receive");
+      return folder;
+    }, async () => {
+      calls.push("acknowledge");
+      if (rejectAck) throw new Error("server unavailable");
+    });
+
+    await assert.rejects(receive(), /server unavailable/);
+    assert.equal(pending.get("item")?.status, "ready");
+    rejectAck = false;
+    assert.deepEqual(await receive(), {
+      path: `/receive/${fileName}`, fileName, encrypted: true, status: "ready", folder,
+    });
+    assert.deepEqual(calls, ["download", "finish receive", "acknowledge", "acknowledge"]);
+    assert.equal(pending.size, 0);
+  });
+}
+
+test("a folder extraction retry uses the saved archive and only then acknowledges", async () => {
+  const pending = new Map<string, QueueReceiveState>();
+  const path = "/receive/photos.vorpfolder";
+  const fileName = "photos.vorpfolder";
+  const receive = async (unpack: typeof unpackReceivedFolder, acknowledge: () => Promise<void>) =>
+    receiveQueuedFile(pending, "item", async () => ({ path, fileName, encrypted: false }), unpack, acknowledge);
+  await assert.rejects(receive(async () => {
+    throw new Error("couldn't extract");
+  }, async () => assert.fail("must not acknowledge an incomplete folder")), /couldn't extract/);
+  assert.equal(pending.get("item")?.status, "saved");
+
+  let acknowledged = false;
+  await receiveQueuedFile(pending, "item", async () => assert.fail("must reuse the archive"), async (savedPath, name) => {
+    assert.equal(savedPath, path);
+    assert.equal(name, fileName);
+    return { folderName: "photos", fileCount: 2 };
+  }, async () => {
+    acknowledged = true;
+  });
+  assert.equal(acknowledged, true);
+  assert.equal(pending.size, 0);
 });

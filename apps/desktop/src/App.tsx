@@ -14,7 +14,7 @@ import { VORP_PAIRS, paletteForSeed } from "./avatarPalette";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { TermSessionPanel, openTermStart } from "./TermSessionPanel";
 import { TERM_MIME, type TermInvite, endTermSession } from "./terminalSession";
-import { isFolderArchive, seedStartup, transferSleepInhibition, unpackReceivedFolder } from "./desktopIntegrations";
+import { receiveQueuedFile, seedStartup, transferSleepInhibition, unpackReceivedFolder, type QueueReceiveState } from "./desktopIntegrations";
 
 // Viral attribution: a user who landed on a /v/:code drop page and later
 // signed up counts as an "invited" signup. We persist the code at drop-page
@@ -2865,10 +2865,7 @@ function App() {
   // doesn't fire a notification per file (the whole point of grouping).
   const notifiedFolderIdsRef = useRef<Set<string>>(new Set());
   const downloadedQueueIdsRef = useRef<Set<string>>(new Set());
-  // Keep failed archives for an explicit retry, and completed folders for an accept retry.
-  const queueFoldersRef = useRef(new Map<string,
-    { archivePath: string } | NonNullable<Awaited<ReturnType<typeof unpackReceivedFolder>>>
-  >());
+  const pendingQueueReceivesRef = useRef(new Map<string, QueueReceiveState>());
   //   downloadingQueueIdsRef — "a download+accept is in flight RIGHT NOW".
   // queue-incoming-notify fires polls at 2/8/20 s on top of the 20 s
   // interval, so multiple loadQueue cycles overlap. Without this guard each
@@ -2883,12 +2880,16 @@ function App() {
   const trayDotRef = useRef<boolean | null>(null);
 
   const loadQueue = useCallback(async (retryQueueId?: string) => {
+    const pending = pendingQueueReceivesRef.current;
+    const inFlight = downloadingQueueIdsRef.current;
+    const completed = downloadedQueueIdsRef.current;
     try {
       const res = await api("/queue");
       // A transient 5xx must not blank the inbox / clear the tray dot.
       if (!res.ok) return;
       const data = await res.json();
-      const items: QueueItem[] = data.queue || [];
+      if (pending !== pendingQueueReceivesRef.current) return;
+      const items: QueueItem[] = (data.queue || []).filter((item: QueueItem) => !completed.has(item.queueId));
       setQueueItems(items);
 
       // Tray icon: red dot when there's anything pending.
@@ -2940,21 +2941,18 @@ function App() {
         }
       }
 
-      const queueFolders = queueFoldersRef.current;
-      const downloadable = items.filter(({ queueId }) => {
-        const folder = queueFolders.get(queueId);
-        return (!retryQueueId || retryQueueId === queueId)
-          && !downloadedQueueIdsRef.current.has(queueId)
-          && !downloadingQueueIdsRef.current.has(queueId)
-          && (!folder || "folderName" in folder || retryQueueId === queueId);
-      });
-      if (downloadable.length > 0 && IS_TAURI_EARLY) {
-        // Claim all of these synchronously — BEFORE the first await — so an
-        // overlapping poll computing its own `downloadable` during the
-        // dynamic-import gap can't also grab them.
-        downloadable.forEach(it => downloadingQueueIdsRef.current.add(it.queueId));
-        const { invoke } = await import("@tauri-apps/api/core");
-        const { emit } = await import("@tauri-apps/api/event");
+      if (!IS_TAURI_EARLY || items.length === 0) return;
+      const { invoke } = await import("@tauri-apps/api/core");
+      const { emit } = await import("@tauri-apps/api/event");
+      if (pending !== pendingQueueReceivesRef.current) return;
+      const downloadable = items.filter(({ queueId }) =>
+        (!retryQueueId || retryQueueId === queueId)
+        && !completed.has(queueId)
+        && !inFlight.has(queueId)
+        && (pending.get(queueId)?.status !== "saved" || retryQueueId === queueId)
+      );
+      if (downloadable.length > 0) {
+        downloadable.forEach(it => inFlight.add(it.queueId));
         const emitReceiveState = (
           senderId: string | undefined,
           transferId: string,
@@ -2967,79 +2965,65 @@ function App() {
           if (!senderId) return;
           emit("receive-chat:state", { senderId, transferId, phase, pct, msg, fileName, fileSize }).catch(() => {});
         };
-        await Promise.all(downloadable.map(async item => {
+        const outcomes = await Promise.all(downloadable.map(async item => {
           const logId = startTransferLog({ direction: "receive", peer: item.senderUsername || "—", fileName: item.fileName, fileSize: item.fileSize || 0, path: "queue", stage: "downloading from queue" });
-          const senderId = (item as any).senderId as string | undefined;
-          // Receive chat window auto-spawn disabled in v0.7.28 — see
-          // the queue-incoming-notify handler for the full incident
-          // notes. emitReceiveState is kept for the day we re-enable.
+          const senderId = item.senderId;
           emitReceiveState(senderId, item.queueId, "receiving", 0, `Receiving ${item.fileName}…`, item.fileName, item.fileSize);
           try {
-            const previewRes = await api(`/queue/${item.queueId}/preview`, { method: "POST" });
-            if (!previewRes.ok) {
-              const body = await previewRes.text().catch(() => "");
-              throw new Error(`preview ${previewRes.status}: ${body || previewRes.statusText}`);
-            }
-            const { previewUrl, fileName, enc } = await previewRes.json();
-            const previous = queueFolders.get(item.queueId);
-            let unpackedQ = previous && "folderName" in previous ? previous : null;
-            if (!unpackedQ) {
-              let savedPath = previous && "archivePath" in previous ? previous.archivePath : "";
-              if (!savedPath) {
-                // Three branches:
-                //   - enc.algo === "AES-256-GCM": single-shot prestage
-                //     decrypt (whole ciphertext loaded into memory; only
-                //     used for files ≤ 250 MB).
-                //   - enc.algo === "AES-256-GCM-CHUNKED": v0.8.19 streaming
-                //     queue path. Decrypts one ciphertext chunk at a time;
-                //     peak memory is one chunk regardless of file size.
-                //   - no enc: legacy unencrypted queue upload (raw bytes
-                //     on S3 with bucket-level encryption only). Stream
-                //     straight to disk.
-                //   - enc with unrecognized algo: refuse so an old build
-                //     never silently saves ciphertext as plaintext.
-                if (enc && enc.algo === "AES-256-GCM" && enc.key && enc.nonce) {
+            const { fileName, encrypted, folder: unpackedQ } = await receiveQueuedFile(
+              pending,
+              item.queueId,
+              async () => {
+                const previewRes = await api(`/queue/${item.queueId}/preview`, { method: "POST" });
+                if (!previewRes.ok) {
+                  const body = await previewRes.text().catch(() => "");
+                  throw new Error(`preview ${previewRes.status}: ${body || previewRes.statusText}`);
+                }
+                const { previewUrl, fileName, enc } = await previewRes.json();
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+
+                let path: string;
+                if (enc?.algo === "AES-256-GCM" && enc.key && enc.nonce) {
                   updateTransferLog(logId, { path: "prestage", stage: "decrypting prestaged file" });
-                  savedPath = await invoke<string>("prestage_download_decrypt", {
+                  path = await invoke<string>("prestage_download_decrypt", {
                     url: previewUrl,
                     fileName,
                     encKeyB64: enc.key,
                     nonceB64: enc.nonce,
                   });
-                } else if (enc && enc.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
+                } else if (enc?.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
                   updateTransferLog(logId, { path: "queue", stage: "streaming + decrypting" });
-                  savedPath = await invoke<string>("queue_download_decrypt_streaming", {
+                  path = await invoke<string>("queue_download_decrypt_streaming", {
                     url: previewUrl,
                     fileName,
                     keyB64: enc.key,
                     noncePrefixB64: enc.noncePrefix,
                     chunkPlainSize: enc.chunkPlainSize,
-                    // Lets the decryptor reject a download cut short at a chunk boundary.
-                    expectedSize: item.fileSize > 0 ? item.fileSize : null,
+                    expectedSize: item.fileSize ?? null,
                   });
                 } else if (enc) {
                   throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
                 } else {
-                  savedPath = await invoke<string>("download_streamed", { url: previewUrl, fileName });
+                  path = await invoke<string>("download_streamed", { url: previewUrl, fileName, expectedSize: item.fileSize ?? null });
                 }
-              }
-              try {
-                unpackedQ = await unpackReceivedFolder(savedPath, fileName);
-              } catch (error) {
-                queueFolders.set(item.queueId, { archivePath: savedPath });
-                throw error;
-              }
-              if (unpackedQ) queueFolders.set(item.queueId, unpackedQ);
-            }
-            // Acknowledge only after any archive has been extracted.
-            const acceptRes = await api(`/queue/${item.queueId}/accept`, { method: "POST" });
-            if (!acceptRes.ok) {
-              const body = await acceptRes.text().catch(() => "");
-              throw new Error(`accept ${acceptRes.status}: ${body || acceptRes.statusText}`);
-            }
-            downloadedQueueIdsRef.current.add(item.queueId);
-            queueFolders.delete(item.queueId);
-            transferDelivered(logId, { path: enc ? "prestage" : "queue" });
+                return { path, fileName, encrypted: Boolean(enc) };
+              },
+              (path, fileName) => {
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+                return unpackReceivedFolder(path, fileName, invoke);
+              },
+              async () => {
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+                const acceptRes = await api(`/queue/${item.queueId}/accept`, { method: "POST" });
+                if (!acceptRes.ok) {
+                  const body = await acceptRes.text().catch(() => "");
+                  throw new Error(`accept ${acceptRes.status}: ${body || acceptRes.statusText}`);
+                }
+              },
+            );
+            if (pending !== pendingQueueReceivesRef.current) return false;
+            completed.add(item.queueId);
+            transferDelivered(logId, { path: encrypted ? "prestage" : "queue" });
             emitReceiveState(senderId, item.queueId, "done", 100, `Got ${fileName}`, fileName, item.fileSize);
             if (unpackedQ) {
               if (!isFirstLoad) notify("VORP", `Got ${unpackedQ.folderName} (${unpackedQ.fileCount} file${unpackedQ.fileCount === 1 ? "" : "s"}) from ${item.senderUsername}`);
@@ -3052,17 +3036,26 @@ function App() {
               showToast(`Got ${fileName} from ${item.senderUsername}`);
               notify("VORP", `Got ${fileName} from ${item.senderUsername}`);
             }
+            return true;
           } catch (e) {
-            transferFailed(logId, "queue download", e);
-            emitReceiveState(senderId, item.queueId, "error", 0, `Couldn't receive ${item.fileName}`, item.fileName, item.fileSize);
-            const folder = queueFolders.get(item.queueId);
-            if (folder && "archivePath" in folder) showToast(`Couldn't receive ${item.fileName}`);
+            transferFailed(logId, "queue receive", e);
+            if (pending === pendingQueueReceivesRef.current) {
+              const message = pending.get(item.queueId)?.status === "ready"
+                ? `Saved ${item.fileName}, but couldn't confirm receipt`
+                : `Couldn't receive ${item.fileName}`;
+              emitReceiveState(senderId, item.queueId, "error", 0, message, item.fileName, item.fileSize);
+              if (retryQueueId || pending.get(item.queueId)?.status === "saved") showToast(message);
+            }
             console.warn(`[queue] receive failed for "${item.fileName}" (queueId=${item.queueId}):`, e);
+            return false;
           } finally {
-            downloadingQueueIdsRef.current.delete(item.queueId);
+            inFlight.delete(item.queueId);
           }
         }));
-        loadQueue();
+        if (outcomes.some(Boolean) && pending === pendingQueueReceivesRef.current) {
+          setQueueItems(items => items.filter(item => !completed.has(item.queueId)));
+          void loadQueue();
+        }
       }
     } catch {}
   }, []);
@@ -4325,8 +4318,9 @@ function App() {
     setIncomingFlow(null);
     notifiedQueueIdsRef.current.clear();
     notifiedFolderIdsRef.current.clear();
-    downloadedQueueIdsRef.current.clear();
-    queueFoldersRef.current = new Map();
+    downloadedQueueIdsRef.current = new Set();
+    downloadingQueueIdsRef.current = new Set();
+    pendingQueueReceivesRef.current = new Map();
     queueFirstLoadRef.current = true;
     trayDotRef.current = null;
     if (IS_TAURI_EARLY) {
@@ -5934,8 +5928,7 @@ function App() {
 
   // ---- Inbox ----
   const handleQueueAccept = async (queueId: string) => {
-    const item = queueItems.find(item => item.queueId === queueId);
-    if (IS_TAURI_EARLY && (queueFoldersRef.current.has(queueId) || (item && isFolderArchive(item.fileName)))) {
+    if (IS_TAURI_EARLY) {
       await loadQueue(queueId);
       return;
     }
@@ -5952,20 +5945,32 @@ function App() {
     }
   };
 
-  const handleQueueDecline = async (queueId: string) => {
-    const res = await api(`/queue/${queueId}/decline`, { method: "POST" });
-    if (res.ok) queueFoldersRef.current.delete(queueId);
-    loadQueue();
-  };
-
-  const handleQueueSaveToVault = async (queueId: string) => {
+  const removeQueueItem = async (queueId: string, action: "decline" | "save-to-vault") => {
+    const inFlight = downloadingQueueIdsRef.current;
+    const completed = downloadedQueueIdsRef.current;
+    const pending = pendingQueueReceivesRef.current;
+    if (completed.has(queueId)) return;
+    if (inFlight.has(queueId)) {
+      showToast("This item is still being received");
+      return;
+    }
+    inFlight.add(queueId);
     try {
-      const res = await api(`/queue/${queueId}/save-to-vault`, { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      loadQueue();
-    } catch (err: any) {
-      alert(err.message || "Couldn't save to your VORP folder");
+      const res = await api(`/queue/${queueId}/${action}`, { method: "POST" });
+      if (pending !== pendingQueueReceivesRef.current) return;
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error);
+      }
+      completed.add(queueId);
+      pending.delete(queueId);
+      void loadQueue();
+    } catch (error) {
+      if (pending === pendingQueueReceivesRef.current) {
+        showToast(error instanceof Error && error.message ? error.message : "Couldn't update the inbox");
+      }
+    } finally {
+      inFlight.delete(queueId);
     }
   };
 
@@ -8917,8 +8922,8 @@ function App() {
                     </div>
                     <div className="inbox-actions">
                       <button className="btn btn-primary" onClick={() => handleQueueAccept(item.queueId)} style={{ padding: "6px 14px", fontSize: 11 }}>Accept</button>
-                      <button className="btn btn-ghost" onClick={() => handleQueueSaveToVault(item.queueId)} style={{ padding: "6px 10px", fontSize: 11 }}>{Icons.vault}</button>
-                      <button className="btn btn-ghost" onClick={() => handleQueueDecline(item.queueId)} style={{ padding: "6px 10px", fontSize: 11, color: "var(--danger)" }}>Decline</button>
+                      <button className="btn btn-ghost" onClick={() => removeQueueItem(item.queueId, "save-to-vault")} style={{ padding: "6px 10px", fontSize: 11 }}>{Icons.vault}</button>
+                      <button className="btn btn-ghost" onClick={() => removeQueueItem(item.queueId, "decline")} style={{ padding: "6px 10px", fontSize: 11, color: "var(--danger)" }}>Decline</button>
                     </div>
                   </div>
                 ))}
