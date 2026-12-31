@@ -2327,5 +2327,47 @@ mod tests {
     ) -> (u64, std::path::PathBuf) {
         open_receive_in_dir(&dir.path().canonicalize().unwrap(), name, expected).unwrap()
     }
+
+    #[test]
+    fn receive_abort_cleans_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 10);
+        let (other, other_path) = open_test_receive(&dir, "incoming.bin", 5);
+        assert_eq!(other_path.file_name().unwrap(), "incoming (2).bin");
+        write_chunk_to_handle(id, 0, b"first").unwrap();
+        recv_abort(id).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_chunk_to_handle(id, 5, b"later").is_err());
+        recv_abort(id).unwrap();
+
+        let (id, retry_path) = open_test_receive(&dir, "incoming.bin", 5);
+        assert_eq!(retry_path, path);
+        write_chunk_to_handle(other, 0, b"other").unwrap();
+        write_chunk_to_handle(id, 0, b"retry").unwrap();
+        recv_close(other).unwrap();
+        recv_close(id).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"retry");
+        assert_eq!(std::fs::read(other_path).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn incomplete_receive_cannot_close_successfully() {
+        let dir = tempfile::tempdir().unwrap();
+        for writes in [None, Some((0, &b"early"[..])), Some((5, &b"later"[..]))] {
+            let (id, path) = open_test_receive(&dir, "incoming.bin", 10);
+            if let Some((offset, bytes)) = writes {
+                write_chunk_to_handle(id, offset, bytes).unwrap();
+            }
+            assert!(recv_close(id).is_err());
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 0);
+        recv_close(id).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    }
     }
 }
