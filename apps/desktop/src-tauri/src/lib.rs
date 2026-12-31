@@ -2108,7 +2108,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     #[cfg(not(target_os = "windows"))]
     #[test]
@@ -2124,11 +2124,6 @@ mod tests {
         assert!(show_incoming_file_toast_cmd(String::new(), String::new(), String::new(), None).is_err());
     }
 
-    /// Open a temp file, register it in recv_files, write 256 KB chunks
-    /// in shuffled order (mirroring how the WebRTC engine delivers them),
-    /// flush + close, then read the file back and verify byte-for-byte.
-    /// Uses 8 MB total so the test stays fast — same plumbing handles
-    /// arbitrary size.
     #[test]
     fn streaming_write_assembles_correct_file_from_out_of_order_chunks() {
         const CHUNK: usize = 256 * 1024;
@@ -2144,20 +2139,8 @@ mod tests {
             }
         }
 
-        // Manually allocate a temp file and a fresh handle id, mirroring
-        // what recv_open does (minus the vorp_save_dir/path-uniquify dance).
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-streaming-test-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        file.set_len(TOTAL as u64).expect("set_len");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "shuffle.bin", TOTAL as u64);
 
         // Shuffle chunk order with a deterministic-ish swap so the test
         // exercises seek-write rather than sequential append. Linear
@@ -2176,10 +2159,7 @@ mod tests {
             write_chunk_to_handle(handle_id, offset, bytes).expect("write_chunk_to_handle");
         }
 
-        // Flush + close mirrors recv_close.
-        let mut file = recv_files().lock().unwrap().remove(&handle_id).unwrap();
-        file.flush().unwrap();
-        drop(file);
+        recv_close(handle_id).unwrap();
 
         // Read back and verify byte-for-byte. If any seek went wrong, this
         // catches it — the per-chunk checksum-via-pattern is precise.
@@ -2187,9 +2167,6 @@ mod tests {
         std::fs::File::open(&dest).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got.len(), TOTAL, "file size mismatch");
         assert_eq!(got, expected, "byte content mismatch — seek/offset bug?");
-
-        // Clean up.
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// Concurrent writes from multiple "channels" (the engine fans out
@@ -2210,18 +2187,8 @@ mod tests {
             }
         }
 
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-streaming-concurrent-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        file.set_len(TOTAL as u64).expect("set_len");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "concurrent.bin", TOTAL as u64);
 
         let expected_arc = std::sync::Arc::new(expected.clone());
         let mut handles = Vec::new();
@@ -2239,15 +2206,11 @@ mod tests {
         }
         for h in handles { h.join().unwrap(); }
 
-        let mut file = recv_files().lock().unwrap().remove(&handle_id).unwrap();
-        file.flush().unwrap();
-        drop(file);
+        recv_close(handle_id).unwrap();
 
         let mut got = Vec::with_capacity(TOTAL);
         std::fs::File::open(&dest).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, expected, "concurrent writes corrupted file");
-
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// Wire file names must not escape the receive folder on Windows
@@ -2336,21 +2299,13 @@ mod tests {
     /// Bytes past the size announced at open are refused.
     #[test]
     fn write_past_announced_size_is_rejected() {
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-overrun-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let file = std::fs::File::create(&dest).unwrap();
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
-        recv_paths().lock().unwrap().insert(handle_id, (dest.clone(), 10));
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "overrun.bin", 10);
         write_chunk_to_handle(handle_id, 0, b"0123456789").expect("in range");
         assert!(write_chunk_to_handle(handle_id, 5, b"0123456789").is_err());
         assert!(write_chunk_to_handle(handle_id, u64::MAX, b"x").is_err());
         recv_close(handle_id).expect("close");
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 10);
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// recv_close behavior: writing after close must fail (handle removed
@@ -2358,23 +2313,19 @@ mod tests {
     /// in-flight writes.
     #[test]
     fn write_after_close_fails_with_invalid_handle() {
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-after-close-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, _) = open_test_receive(&dir, "closed.bin", 5);
 
         write_chunk_to_handle(handle_id, 0, b"hello").expect("first write ok");
         recv_close(handle_id).expect("close ok");
         let err = write_chunk_to_handle(handle_id, 5, b"world").unwrap_err();
         assert!(err.contains("invalid handle id"), "got: {}", err);
+    }
 
-        let _ = std::fs::remove_file(&dest);
+    fn open_test_receive(
+        dir: &tempfile::TempDir, name: &str, expected: u64,
+    ) -> (u64, std::path::PathBuf) {
+        open_receive_in_dir(&dir.path().canonicalize().unwrap(), name, expected).unwrap()
+    }
     }
 }
