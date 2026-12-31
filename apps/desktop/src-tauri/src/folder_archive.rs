@@ -24,7 +24,7 @@
 //! untrusted and validated against traversal before a byte is written.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"VORPPK01";
@@ -260,13 +260,9 @@ fn unpack_to(archive_path: &Path, dest_root: &Path) -> Result<u64, String> {
     let mut file_count: u64 = 0;
     let mut buf = vec![0u8; COPY_BUF];
 
-    loop {
+    while !r.fill_buf().map_err(|e| e.to_string())?.is_empty() {
         let mut len_b = [0u8; 2];
-        match r.read_exact(&mut len_b) {
-            Ok(()) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break, // clean end
-            Err(e) => return Err(e.to_string()),
-        }
+        r.read_exact(&mut len_b).map_err(|e| e.to_string())?;
         let plen = u16::from_le_bytes(len_b) as usize;
         let mut p_bytes = vec![0u8; plen];
         r.read_exact(&mut p_bytes).map_err(|e| e.to_string())?;
