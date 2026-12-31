@@ -853,20 +853,27 @@ fn save_received_file(file_name: String, data: Vec<u8>) -> Result<String, String
 // transfer, writes chunks at offsets via raw-binary IPC as they arrive
 // off the wire, and closes when DONE. The full file is never held in
 // JS memory — peak memory is one chunk (~256 KB) plus IPC framing.
-static RECV_FILES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::fs::File>>> =
-    std::sync::OnceLock::new();
-fn recv_files() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::fs::File>> {
-    RECV_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct ReceiveHandle {
+    path: std::path::PathBuf,
+    // Close takes the file before syncing, leaving the name reserved until publish.
+    transfer: Option<ReceiveFile>,
 }
-// On-disk path per handle, so recv_abort can delete a failed/orphaned
-// receive's file. (A duplicate or dead transfer can open a handle, then
-// never deliver chunks — recv_abort lets the JS watchdog clean it up.)
-// Value = (path, expected total size).
-static RECV_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (std::path::PathBuf, u64)>>> =
-    std::sync::OnceLock::new();
-fn recv_paths() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (std::path::PathBuf, u64)>> {
-    RECV_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+
+struct ReceiveFile {
+    file: std::fs::File,
+    expected: u64,
+    written: std::collections::BTreeMap<u64, u64>,
+    #[cfg(target_os = "macos")]
+    stage: ReceiveStage,
 }
+
+fn recv_files() -> &'static std::sync::Mutex<std::collections::HashMap<u64, ReceiveHandle>> {
+    static FILES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, ReceiveHandle>>,
+    > = std::sync::OnceLock::new();
+    FILES.get_or_init(Default::default)
+}
+
 static RECV_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(all(test, target_os = "macos"))]
@@ -1253,39 +1260,67 @@ fn keep_awake(on: bool) -> Result<(), String> {
 // the main thread, so every chunk write and the final fsync froze the window.
 #[tauri::command(async)]
 fn recv_open(file_name: String, total_size: u64) -> Result<serde_json::Value, String> {
-    // create_new under the hood: never truncates a file someone else (another
-    // concurrent receive) just created under the same name.
-    let (file, dest) = create_unique_in_vorp(&file_name)?;
-    // Refuse up front if the file can't fit, instead of failing hours or
-    // days into a huge transfer. Keeps a little headroom for the OS.
-    if let Some(dir) = dest.parent() {
-        if let Err(e) = ensure_free_space(dir, total_size) {
-            drop(file);
-            let _ = std::fs::remove_file(&dest);
-            return Err(e);
-        }
-    }
-    // NOTE: we deliberately do NOT pre-allocate with set_len(total_size).
-    // A receive that opens the handle but never gets chunks (a duplicate
-    // or dead transfer) would otherwise leave a full-size file of pure
-    // zeros that looks like a real download but won't open — the v0.8.9
-    // "8.9 MB zero PDF" bug. Chunks seek-write at their offset, so the
-    // file grows to the right size as data lands; an orphaned receive
-    // stays 0 bytes (and recv_abort deletes it). ENOSPC now surfaces on
-    // the first failing chunk write instead of up front, which is fine.
-    let id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    recv_files()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, file);
-    recv_paths()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, (dest.clone(), total_size));
+    let (id, dest) = open_receive_in_dir(&vorp_save_dir()?, &file_name, total_size)?;
     Ok(serde_json::json!({
         "handleId": id,
         "path": dest.to_string_lossy(),
     }))
+}
+
+fn open_receive_in_dir(
+    dir: &std::path::Path,
+    file_name: &str,
+    expected: u64,
+) -> Result<(u64, std::path::PathBuf), String> {
+    let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let (file, path, stage) = {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+
+        let (parent, parent_path, leaf) = receive_parent_macos(dir, file_name)?;
+        ensure_free_space_at(&parent, expected)?;
+        let mut available = None;
+        for attempt in 0..1000 {
+            let name = receive_candidate(&leaf, attempt);
+            let path = parent_path.join(&name);
+            if handles.values().any(|handle| handle.path == path) {
+                continue;
+            }
+            match statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => {
+                    available = Some(path);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let path = available.ok_or_else(|| format!("could not find a free name for {file_name}"))?;
+        let (file, stage) = ReceiveStage::create(parent)?;
+        (file, path, stage)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (file, path) = {
+        let (file, path) = create_unique_in_dir(dir, file_name)?;
+        if let Err(e) = ensure_free_space(path.parent().unwrap(), expected) {
+            drop(file);
+            let _ = util::remove_file_retry(&path);
+            return Err(e);
+        }
+        (file, path)
+    };
+
+    let transfer = ReceiveFile {
+        file,
+        expected,
+        written: Default::default(),
+        #[cfg(target_os = "macos")]
+        stage,
+    };
+    let id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    handles.insert(id, ReceiveHandle { path: path.clone(), transfer: Some(transfer) });
+    Ok((id, path))
 }
 
 /// Write a chunk of bytes to a previously-opened receive handle. The chunk
@@ -1314,79 +1349,106 @@ fn recv_write(req: tauri::ipc::Request<'_>) -> Result<(), String> {
     write_chunk_to_handle(handle_id, offset, bytes)
 }
 
-/// Pure helper extracted from recv_write so it can be exercised by unit
-/// tests without constructing a tauri::ipc::Request. Same locking + seek
-/// + write semantics; does NOT touch IPC.
 fn write_chunk_to_handle(handle_id: u64, offset: u64, bytes: &[u8]) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
-    // Never write past the size announced at open: a bad offset would grow a
-    // huge sparse file (or eat the disk) far beyond what the free-space check
-    // approved.
-    if let Ok(paths) = recv_paths().lock() {
-        if let Some((_, expected)) = paths.get(&handle_id) {
-            let end = offset.checked_add(bytes.len() as u64);
-            if end.map_or(true, |e| e > *expected) {
-                return Err(format!("recv_write: chunk at {} overruns file size {}", offset, expected));
-            }
-        }
-    }
-    let mut guard = recv_files().lock().map_err(|e| e.to_string())?;
-    let file = guard
+    let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+    let handle = handles
         .get_mut(&handle_id)
         .ok_or_else(|| format!("recv_write: invalid handle id {}", handle_id))?;
-    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
+    let transfer = handle.transfer.as_mut()
+        .ok_or_else(|| format!("recv_write: invalid handle id {}", handle_id))?;
+    let end = offset.checked_add(bytes.len() as u64)
+        .filter(|end| *end <= transfer.expected)
+        .ok_or_else(|| format!("recv_write: chunk at {offset} overruns file size {}", transfer.expected))?;
+    #[cfg(target_os = "macos")]
+    transfer.stage.validate(&handle.path, &transfer.file)?;
+    if !bytes.is_empty() {
+        transfer.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        transfer.file.write_all(bytes).map_err(|e| e.to_string())?;
+        transfer.record_write(offset, end);
+    }
     Ok(())
 }
 
-/// Flush + close a receive handle. After this returns the file on disk
-/// is durable. Returns the final on-disk path (echoed from recv_open's
-/// reservation, but resolved here in case the caller lost it).
-#[tauri::command(async)]
-fn recv_close(handle_id: u64) -> Result<(), String> {
-    let mut file = recv_files()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&handle_id)
-        .ok_or_else(|| format!("recv_close: invalid handle id {}", handle_id))?;
-    // The global lock is released here: sync_all on a big file can take many
-    // seconds, and holding the lock stalled every other receive's writes.
-    use std::io::Write;
-    file.flush().map_err(|e| e.to_string())?;
-    // Make sure the bytes are really on disk before we call it delivered.
-    file.sync_all().map_err(|e| e.to_string())?;
-    // A clean close means the transfer finished — keep the file and drop
-    // the path bookkeeping. If the file is somehow still empty, discard it
-    // rather than leave a 0-byte husk in ~/VORP.
-    drop(file);
-    let path = recv_paths().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    if let Some((p, expected)) = path {
-        // A genuinely empty file (expected 0 bytes) is a real delivery; only
-        // discard a 0-byte husk when data was expected.
-        let empty = std::fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(false);
-        if empty && expected > 0 {
-            let _ = util::remove_file_retry(&p);
-        } else {
-            util::mark_downloaded(&p);
+impl ReceiveFile {
+    fn record_write(&mut self, mut start: u64, mut end: u64) {
+        // Length alone misses holes left by dropped out-of-order chunks.
+        if let Some((&prev_start, &prev_end)) = self.written.range(..start).next_back() {
+            if prev_end >= start {
+                start = prev_start;
+                end = end.max(prev_end);
+                self.written.remove(&prev_start);
+            }
+        }
+        while let Some((&next_start, &next_end)) = self.written.range(start..=end).next() {
+            end = end.max(next_end);
+            self.written.remove(&next_start);
+        }
+        self.written.insert(start, end);
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        use std::io::Write;
+        if (self.expected > 0 && self.written.get(&0) != Some(&self.expected))
+            || self.file.metadata().map_err(|e| e.to_string())?.len() != self.expected
+        {
+            return Err("Receive incomplete: missing file data".into());
+        }
+        self.file.flush().and_then(|_| self.file.sync_all()).map_err(|e| e.to_string())
+    }
+
+    fn discard(self, _path: &std::path::Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.stage.discard(&self.file);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(self.file);
+            util::remove_file_retry(_path).map_err(|e| e.to_string())
         }
     }
+}
+
+/// Flush a complete receive before publishing its final path.
+#[tauri::command(async)]
+fn recv_close(handle_id: u64) -> Result<(), String> {
+    let (path, mut transfer) = {
+        let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+        handles.get_mut(&handle_id)
+            .and_then(|handle| Some((handle.path.clone(), handle.transfer.take()?)))
+            .ok_or_else(|| format!("recv_close: invalid handle id {}", handle_id))?
+    };
+    let result = transfer.sync().and_then(|_| {
+        let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+        if handles.remove(&handle_id).is_none() {
+            return Err("Receive aborted before completion".into());
+        }
+        #[cfg(target_os = "macos")]
+        transfer.stage.publish(&path, &transfer.file)?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        let cleanup = transfer.discard(&path);
+        recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
+        cleanup.map_err(|e| format!("{error}; could not clean the partial receive: {e}"))?;
+        return Err(error);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(transfer);
+        util::mark_downloaded(&path);
+    }
     Ok(())
 }
 
-/// Tear down a receive handle WITHOUT keeping the file — used when the JS
-/// side gives up on a stalled/duplicate transfer. Deletes the partial
-/// (usually 0-byte) file so a dead receive doesn't litter ~/VORP with a
-/// husk that looks like a real download.
 #[tauri::command(async)]
 fn recv_abort(handle_id: u64) -> Result<(), String> {
-    // Drop the file handle first so the delete isn't blocked on Windows.
-    let _ = recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    let path = recv_paths().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    if let Some((p, _)) = path {
-        // Retry: antivirus often still has the fresh file open.
-        let _ = util::remove_file_retry(&p);
+    let handle = recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
+    if let Some(ReceiveHandle { path, transfer: Some(transfer) }) = handle {
+        transfer.discard(&path)?;
     }
     Ok(())
+}
 
 #[cfg(target_os = "macos")]
 struct ReceiveStage {
