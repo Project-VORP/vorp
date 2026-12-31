@@ -15,6 +15,7 @@
         "maximizable": true,
         "transparent": false,
         "decorations": false,
+        "backgroundThrottling": "throttle",
         "dragDropEnabled": true
       }
     ]
