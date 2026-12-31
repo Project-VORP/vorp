@@ -83,6 +83,10 @@ fn safe_rel(rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
         return false;
     }
+    #[cfg(target_os = "macos")]
+    if rel.len() >= 1024 {
+        return false;
+    }
     for seg in rel.split('/') {
         if seg.is_empty() || seg == ".." || seg == "." || seg.contains(':') {
             return false;
