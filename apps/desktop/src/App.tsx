@@ -14,7 +14,7 @@ import { VORP_PAIRS, paletteForSeed } from "./avatarPalette";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { TermSessionPanel, openTermStart } from "./TermSessionPanel";
 import { TERM_MIME, type TermInvite, endTermSession } from "./terminalSession";
-import { seedStartup, transferSleepInhibition } from "./desktopIntegrations";
+import { isFolderArchive, seedStartup, transferSleepInhibition, unpackReceivedFolder } from "./desktopIntegrations";
 
 // Viral attribution: a user who landed on a /v/:code drop page and later
 // signed up counts as an "invited" signup. We persist the code at drop-page
@@ -8014,29 +8014,6 @@ function App() {
     });
   };
 
-  // A folder arrives as ONE packed `.vorpfolder` archive (see Rust
-  // folder_archive). When such a file lands, unpack it into ~/VORP/<folder>/
-  // and delete the archive, so the user sees the folder tree, not a blob.
-  // Returns the friendly folder name + file count for the notification, or
-  // null if this wasn't an archive / unpack failed (caller falls back to
-  // treating it as a normal file).
-  const FOLDER_ARCHIVE_EXT = ".vorpfolder";
-  const isFolderArchive = (name: string) => name.toLowerCase().endsWith(FOLDER_ARCHIVE_EXT);
-  const unpackReceivedFolder = async (archivePath: string, receivedName: string): Promise<{ folderName: string; fileCount: number } | null> => {
-    if (!IS_TAURI_EARLY || !archivePath || !isFolderArchive(receivedName)) return null;
-    const folderName = receivedName.slice(0, -FOLDER_ARCHIVE_EXT.length) || "folder";
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ destDir: string; fileCount: number }>("unpack_folder", { archivePath, folderName });
-      // The archive was a transport wrapper, not a real download — remove it.
-      try { await invoke("remove_temp_archive", { path: archivePath }); } catch {}
-      return { folderName, fileCount: res.fileCount };
-    } catch (e) {
-      console.warn("[folder] unpack failed:", e);
-      return null;
-    }
-  };
-
   const handleFlowAccept = async () => {
     if (!incomingFlow || !user) return;
     const { roomId, senderId, senderName, fileName, fileSize, mimeType, folder } = incomingFlow;
@@ -8211,6 +8188,7 @@ function App() {
         receivedSize = data.byteLength;
         receivedName = meta.name;
       }
+      const unpacked = IS_TAURI_EARLY ? await unpackReceivedFolder(receivedPath, receivedName) : null;
       track("receive_completed", { source: "flow", size: receivedSize });
       // Record for activity history (receiver POV). senderId is the user
       // who sent us the file; we store it as receiverId on our own record
@@ -8229,8 +8207,6 @@ function App() {
       } catch {}
 
       transferDelivered(logId, { path: "cold-p2p", peer: senderName });
-      // Packed folder (new sender): one transfer → unpack into a tree.
-      const unpacked = await unpackReceivedFolder(receivedPath, receivedName);
       if (unpacked) {
         setFlowState({ phase: "done", fileName: unpacked.folderName });
         notify("VORP", `Got ${unpacked.folderName} (${unpacked.fileCount} file${unpacked.fileCount === 1 ? "" : "s"}) from ${senderName}`);
