@@ -2369,5 +2369,40 @@ mod tests {
         recv_close(id).unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receive_rejects_replaced_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 5);
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(write_chunk_to_handle(id, 0, b"hello").is_err());
+        recv_abort(id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 5);
+        write_chunk_to_handle(id, 0, b"hello").unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(recv_close(id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receive_rejects_replaced_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "selected/incoming.bin", 10);
+        let parent = path.parent().unwrap();
+        let original = dir.path().join("original");
+        std::fs::rename(parent, &original).unwrap();
+        std::fs::create_dir(parent).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(write_chunk_to_handle(id, 0, b"hello").is_err());
+        recv_abort(id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 0);
     }
 }
