@@ -215,7 +215,7 @@ Windows is the supported desktop release. The Apple Silicon CI job compiles and 
 | Received-file provenance | Writes Mark of the Web on filesystems that support it | macOS quarantine is pending. Finder reveals folders and files outside the safe-open allowlist | Safe handling is required |
 | Automatic and manual updates | Uses the official signed Windows update feed | Unavailable until platform artifacts are verified | No |
 
-The table describes feature availability. macOS login, background transfers, and Windows interoperability require runtime verification before release.
+See [Apple Silicon verification](docs/macos-verification.md) for local results and the remaining Windows interoperability checks.
 
 ### Running your own servers
 
