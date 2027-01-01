@@ -3,6 +3,32 @@
 The Mac client is experimental. Windows remains the supported release. See the
 [capability table](../README.md#desktop-platform-readiness) for unavailable integrations.
 
+## Native retest on 1 January 2027
+
+At `4bde256` on Apple Silicon macOS 27.3 (26C62), Node 22.24.0 and
+pnpm 10.33.0, all 63 Rust tests, 48 predictor tests, 8 desktop integration
+tests and all five core suites passed. The desktop build produced an arm64
+debug executable with `cargo build --locked --no-default-features` in
+`apps/desktop/src-tauri`. Both hosted checks passed for this revision.
+
+A temporary Vite probe ran in the native WKWebView with loopback API and
+signaling URLs. Submitting the empty sign-in form displayed “Email and
+password required”. The probe then called the native receive commands
+directly in the default receive folder.
+
+- A zero-byte file and a 100 KiB file written second half first matched
+  their expected bytes. A same-name receive preserved both files.
+- Closing after one of ten bytes failed. Neither that receive nor a
+  cancelled receive left a partial file.
+- All 128 nested Unicode files matched the source bytes after extraction.
+  The 2 GiB stream matched SHA-256
+  `0d6720ee604b674dc80514a9b6e539a17321af8b7b634a65240042d2aa3dfc8c`.
+- `xattr -p com.apple.quarantine` returned a nonempty value for all 133
+  outputs (four standalone files, the extracted root and 128 nested files).
+  The receive fixtures were removed after verification.
+
+Authenticated sign-in, Windows peer transfers and packaged updates remain open.
+
 ## Local run on 31 December 2026
 
 Upstream main was `15cc32ed88d4ea56cfd4b3685fc1828aa692917e`.
