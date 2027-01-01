@@ -415,8 +415,14 @@ fn unpack_in_selected_dir(
         let dest = dir.join(folder_candidate(name, attempt));
         match fs::create_dir(&dest) {
             Ok(()) => {
-                let count = unpack_into(archive, &dest)?;
-                return Ok((dest, count));
+                return match unpack_into(archive, &dest) {
+                    Ok(count) => Ok((dest, count)),
+                    Err(error) => {
+                        fs::remove_dir_all(&dest)
+                            .map_err(|cleanup| format!("{error}; could not remove partial folder: {cleanup}"))?;
+                        Err(error)
+                    }
+                };
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
@@ -596,7 +602,6 @@ mod tests {
         assert_eq!(fs::read(dest.join("data")).unwrap(), b"original");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn archive_failure_removes_partial_output() {
         let tmp = tempfile::tempdir().unwrap();
@@ -622,8 +627,11 @@ mod tests {
         let (published, count) = unpack_in_selected_dir(&archive, &dest, "album").unwrap();
         assert_eq!(count, 1);
         assert_eq!(published, dest.join("album (2)"));
-        crate::util::verify_downloaded(&published).unwrap();
-        crate::util::verify_downloaded(&published.join("nested/data")).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            crate::util::verify_downloaded(&published).unwrap();
+            crate::util::verify_downloaded(&published.join("nested/data")).unwrap();
+        }
         assert_eq!(fs::read(published.join("nested/data")).unwrap(), b"received");
     }
 
