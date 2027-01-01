@@ -28,3 +28,27 @@ jobs:
       - run: pnpm -C apps/desktop exec tsc --noEmit
       - run: pnpm -C apps/desktop test
       - run: npx -y -p typescript@5.9.3 tsc --noEmit -p apps/signaling
+
+  macos-native:
+    runs-on: macos-15
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Verify Apple Silicon toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustc -vV
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:core
+      - run: pnpm build:desktop
+      - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - run: cargo test --locked --lib --manifest-path apps/desktop/src-tauri/Cargo.toml

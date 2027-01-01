@@ -1,0 +1,26 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "VORP",
+        "url": "app.html",
+        "width": 720,
+        "height": 500,
+        "minWidth": 720,
+        "minHeight": 440,
+        "center": true,
+        "resizable": false,
+        "fullscreen": false,
+        "maximizable": true,
+        "transparent": false,
+        "decorations": false,
+        "backgroundThrottling": "throttle",
+        "dragDropEnabled": true
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

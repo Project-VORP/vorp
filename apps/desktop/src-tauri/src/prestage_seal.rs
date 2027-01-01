@@ -208,7 +208,7 @@ pub fn p2p_unseal_assemble(
 
     match inner() {
         Ok(()) => {
-            crate::util::mark_downloaded(&dest);
+            crate::util::finish_download(&dest)?;
             Ok(dest.to_string_lossy().to_string())
         }
         Err(e) => {

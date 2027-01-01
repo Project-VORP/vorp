@@ -228,7 +228,7 @@ pub async fn prestage_download_decrypt(
         return Err(e.to_string());
     }
     drop(file);
-    crate::util::mark_downloaded(&dest);
+    crate::util::finish_download(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 

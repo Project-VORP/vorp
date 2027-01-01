@@ -14,6 +14,7 @@ import { VORP_PAIRS, paletteForSeed } from "./avatarPalette";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { TermSessionPanel, openTermStart } from "./TermSessionPanel";
 import { TERM_MIME, type TermInvite, endTermSession } from "./terminalSession";
+import { receiveQueuedFile, seedStartup, transferSleepInhibition, unpackReceivedFolder, type QueueReceiveState } from "./desktopIntegrations";
 
 // Viral attribution: a user who landed on a /v/:code drop page and later
 // signed up counts as an "invited" signup. We persist the code at drop-page
@@ -193,6 +194,8 @@ function reportIceType(pc: RTCPeerConnection, source: "send" | "receive"): void 
 }
 
 const IS_TAURI_EARLY = !!(window as any).__TAURI_INTERNALS__;
+const HAS_WINDOWS_INTEGRATIONS = IS_TAURI_EARLY &&
+  (window as Window & { __VORP_WINDOWS_INTEGRATIONS__?: boolean }).__VORP_WINDOWS_INTEGRATIONS__ === true;
 if (IS_TAURI_EARLY) {
   document.documentElement.style.background = 'transparent';
   document.body.style.background = 'transparent';
@@ -249,17 +252,10 @@ function diskBackedFile(path: string, size: number, name: string): File {
   } as unknown as File;
 }
 
-// Keep the computer awake while any transfer runs (huge sends take days and
-// sleep would kill the connection). Counted, so overlapping transfers work.
-let awakeCount = 0;
-async function holdAwake(on: boolean) {
-  awakeCount = Math.max(0, awakeCount + (on ? 1 : -1));
-  if (on ? awakeCount !== 1 : awakeCount !== 0) return;
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("keep_awake", { on });
-  } catch { /* not in Tauri, or older build */ }
-}
+const holdAwake = transferSleepInhibition(HAS_WINDOWS_INTEGRATIONS, async (on) => {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("keep_awake", { on });
+});
 
 function makeTauriRecvSink(): AbortableSink {
   let handleId = 0;
@@ -295,6 +291,7 @@ function makeTauriRecvSink(): AbortableSink {
     async close() {
       const invoke = await getInvoke();
       await invoke("recv_close", { handleId });
+      opened = false;
       return savedPath;
     },
     // Tear down a receive that stalled or duplicated, deleting the
@@ -1259,7 +1256,7 @@ function App() {
   const [updateVersion, setUpdateVersion] = useState<string>("");
   const [updateError, setUpdateError] = useState<string>("");
   const runUpdateCheck = async () => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     setUpdateStatus("checking");
     setUpdateError("");
     try {
@@ -1305,7 +1302,7 @@ function App() {
   // start (the app is tray-resident, so this effect doesn't re-run on a
   // tray restore), so there's nothing to yank out from under the user.
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let cancelled = false;
     (async () => {
       try {
@@ -1380,7 +1377,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let cancelled = false;
     let busy = false;
     const IDLE_MS = 10 * 60 * 1000;
@@ -1454,28 +1451,12 @@ function App() {
     };
   }, [applyReadyUpdate]);
 
-  // Open-on-startup default: VORP enrols itself in the user's Run
-  // registry once on first launch so file delivery + tray notifications
-  // work without remembering to launch it. We DO NOT re-enable on later
-  // launches — if the user disables VORP via Windows Settings → Apps →
-  // Startup, that choice persists. The in-app toggle was removed in
-  // v0.6.15; off-by-VORP is now a one-way trip via the OS UI.
+  // Seed the Windows Run key once so later disabling it in Settings sticks.
   useEffect(() => {
-    if (!IS_TAURI) return;
-    // v0.6.38: bumped flag from "vorp_startup_seeded" → "_v2" so existing
-    // installs re-seed once and pick up the --autostart Run-registry
-    // command. Without this they'd keep their old plain-exe command and
-    // wouldn't get the "start in tray" behavior at system login.
-    if (localStorage.getItem("vorp_startup_seeded_v2") === "1") return;
-    import("@tauri-apps/api/core").then(({ invoke }) => {
-      invoke("set_run_on_startup", { enable: true })
-        .then(() => {
-          localStorage.setItem("vorp_startup_seeded_v2", "1");
-          // Drop the old flag so we don't keep both forever.
-          localStorage.removeItem("vorp_startup_seeded");
-        })
-        .catch(() => {});
-    });
+    seedStartup(HAS_WINDOWS_INTEGRATIONS, localStorage, async () => {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_run_on_startup", { enable: true });
+    }).catch(() => {});
   }, []);
   const [quickSendIds, setQuickSendIds] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem("vorp_quick_send") || "[]"); } catch { return []; }
@@ -2803,7 +2784,7 @@ function App() {
   // and each redundant call rewrites the registry Explorer is reading.
   const lastQuickSendPayload = useRef("");
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     if (friends.length === 0) return;
     const accepted = friends.filter(f => f.status === "accepted");
     const lastBy: Record<string, number> = {};
@@ -2884,6 +2865,7 @@ function App() {
   // doesn't fire a notification per file (the whole point of grouping).
   const notifiedFolderIdsRef = useRef<Set<string>>(new Set());
   const downloadedQueueIdsRef = useRef<Set<string>>(new Set());
+  const pendingQueueReceivesRef = useRef(new Map<string, QueueReceiveState>());
   //   downloadingQueueIdsRef — "a download+accept is in flight RIGHT NOW".
   // queue-incoming-notify fires polls at 2/8/20 s on top of the 20 s
   // interval, so multiple loadQueue cycles overlap. Without this guard each
@@ -2897,13 +2879,17 @@ function App() {
   // every loadQueue with the same dot/no-dot setting.
   const trayDotRef = useRef<boolean | null>(null);
 
-  const loadQueue = useCallback(async () => {
+  const loadQueue = useCallback(async (retryQueueId?: string) => {
+    const pending = pendingQueueReceivesRef.current;
+    const inFlight = downloadingQueueIdsRef.current;
+    const completed = downloadedQueueIdsRef.current;
     try {
       const res = await api("/queue");
       // A transient 5xx must not blank the inbox / clear the tray dot.
       if (!res.ok) return;
       const data = await res.json();
-      const items: QueueItem[] = data.queue || [];
+      if (pending !== pendingQueueReceivesRef.current) return;
+      const items: QueueItem[] = (data.queue || []).filter((item: QueueItem) => !completed.has(item.queueId));
       setQueueItems(items);
 
       // Tray icon: red dot when there's anything pending.
@@ -2916,7 +2902,9 @@ function App() {
       // pending" indicator on the taskbar icon). Same trigger as
       // the tray dot — keep them visually consistent. Count is the
       // pending-queue length; 0 clears the overlay.
-      (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: items.length }).catch(() => {});
+      if (HAS_WINDOWS_INTEGRATIONS) {
+        (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: items.length }).catch(() => {});
+      }
 
       const isFirstLoad = queueFirstLoadRef.current;
       queueFirstLoadRef.current = false;
@@ -2953,17 +2941,18 @@ function App() {
         }
       }
 
-      // Auto-download anything we haven't already pulled. Items only land
-      // in `downloadedQueueIdsRef` after BOTH `download_streamed` and
-      // `/accept` succeed, so transient failures retry on every poll.
-      const downloadable = items.filter(it => !downloadedQueueIdsRef.current.has(it.queueId) && !downloadingQueueIdsRef.current.has(it.queueId));
-      if (downloadable.length > 0 && IS_TAURI_EARLY) {
-        // Claim all of these synchronously — BEFORE the first await — so an
-        // overlapping poll computing its own `downloadable` during the
-        // dynamic-import gap can't also grab them.
-        downloadable.forEach(it => downloadingQueueIdsRef.current.add(it.queueId));
-        const { invoke } = await import("@tauri-apps/api/core");
-        const { emit } = await import("@tauri-apps/api/event");
+      if (!IS_TAURI_EARLY || items.length === 0) return;
+      const { invoke } = await import("@tauri-apps/api/core");
+      const { emit } = await import("@tauri-apps/api/event");
+      if (pending !== pendingQueueReceivesRef.current) return;
+      const downloadable = items.filter(({ queueId }) =>
+        (!retryQueueId || retryQueueId === queueId)
+        && !completed.has(queueId)
+        && !inFlight.has(queueId)
+        && (pending.get(queueId)?.status !== "saved" || retryQueueId === queueId)
+      );
+      if (downloadable.length > 0) {
+        downloadable.forEach(it => inFlight.add(it.queueId));
         const emitReceiveState = (
           senderId: string | undefined,
           transferId: string,
@@ -2976,72 +2965,66 @@ function App() {
           if (!senderId) return;
           emit("receive-chat:state", { senderId, transferId, phase, pct, msg, fileName, fileSize }).catch(() => {});
         };
-        await Promise.all(downloadable.map(async item => {
+        const outcomes = await Promise.all(downloadable.map(async item => {
           const logId = startTransferLog({ direction: "receive", peer: item.senderUsername || "—", fileName: item.fileName, fileSize: item.fileSize || 0, path: "queue", stage: "downloading from queue" });
-          const senderId = (item as any).senderId as string | undefined;
-          // Receive chat window auto-spawn disabled in v0.7.28 — see
-          // the queue-incoming-notify handler for the full incident
-          // notes. emitReceiveState is kept for the day we re-enable.
+          const senderId = item.senderId;
           emitReceiveState(senderId, item.queueId, "receiving", 0, `Receiving ${item.fileName}…`, item.fileName, item.fileSize);
           try {
-            const previewRes = await api(`/queue/${item.queueId}/preview`, { method: "POST" });
-            if (!previewRes.ok) {
-              const body = await previewRes.text().catch(() => "");
-              throw new Error(`preview ${previewRes.status}: ${body || previewRes.statusText}`);
-            }
-            const { previewUrl, fileName, enc } = await previewRes.json();
-            // Three branches:
-            //   - enc.algo === "AES-256-GCM": single-shot prestage
-            //     decrypt (whole ciphertext loaded into memory; only
-            //     used for files ≤ 250 MB).
-            //   - enc.algo === "AES-256-GCM-CHUNKED": v0.8.19 streaming
-            //     queue path. Decrypts one ciphertext chunk at a time;
-            //     peak memory is one chunk regardless of file size.
-            //   - no enc: legacy unencrypted queue upload (raw bytes
-            //     on S3 with bucket-level encryption only). Stream
-            //     straight to disk.
-            //   - enc with unrecognized algo: refuse so an old build
-            //     never silently saves ciphertext as plaintext.
-            let savedPath = "";
-            if (enc && enc.algo === "AES-256-GCM" && enc.key && enc.nonce) {
-              updateTransferLog(logId, { path: "prestage", stage: "decrypting prestaged file" });
-              savedPath = await invoke<string>("prestage_download_decrypt", {
-                url: previewUrl,
-                fileName,
-                encKeyB64: enc.key,
-                nonceB64: enc.nonce,
-              });
-            } else if (enc && enc.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
-              updateTransferLog(logId, { path: "queue", stage: "streaming + decrypting" });
-              savedPath = await invoke<string>("queue_download_decrypt_streaming", {
-                url: previewUrl,
-                fileName,
-                keyB64: enc.key,
-                noncePrefixB64: enc.noncePrefix,
-                chunkPlainSize: enc.chunkPlainSize,
-                // Lets the decryptor reject a download cut short at a chunk boundary.
-                expectedSize: item.fileSize > 0 ? item.fileSize : null,
-              });
-            } else if (enc) {
-              throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
-            } else {
-              savedPath = await invoke<string>("download_streamed", { url: previewUrl, fileName });
-            }
-            // Server-side: drop the queue row + S3 object. If /accept
-            // fails we don't mark downloaded — next poll will re-download
-            // (writing a "(2)" suffix variant) and try accept again.
-            // Wasteful in that edge case but self-healing.
-            const acceptRes = await api(`/queue/${item.queueId}/accept`, { method: "POST" });
-            if (!acceptRes.ok) {
-              const body = await acceptRes.text().catch(() => "");
-              throw new Error(`accept ${acceptRes.status}: ${body || acceptRes.statusText}`);
-            }
-            downloadedQueueIdsRef.current.add(item.queueId);
-            transferDelivered(logId, { path: enc ? "prestage" : "queue" });
+            const { fileName, encrypted, folder: unpackedQ } = await receiveQueuedFile(
+              pending,
+              item.queueId,
+              async () => {
+                const previewRes = await api(`/queue/${item.queueId}/preview`, { method: "POST" });
+                if (!previewRes.ok) {
+                  const body = await previewRes.text().catch(() => "");
+                  throw new Error(`preview ${previewRes.status}: ${body || previewRes.statusText}`);
+                }
+                const { previewUrl, fileName, enc } = await previewRes.json();
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+
+                let path: string;
+                if (enc?.algo === "AES-256-GCM" && enc.key && enc.nonce) {
+                  updateTransferLog(logId, { path: "prestage", stage: "decrypting prestaged file" });
+                  path = await invoke<string>("prestage_download_decrypt", {
+                    url: previewUrl,
+                    fileName,
+                    encKeyB64: enc.key,
+                    nonceB64: enc.nonce,
+                  });
+                } else if (enc?.algo === "AES-256-GCM-CHUNKED" && enc.key && enc.noncePrefix && typeof enc.chunkPlainSize === "number") {
+                  updateTransferLog(logId, { path: "queue", stage: "streaming + decrypting" });
+                  path = await invoke<string>("queue_download_decrypt_streaming", {
+                    url: previewUrl,
+                    fileName,
+                    keyB64: enc.key,
+                    noncePrefixB64: enc.noncePrefix,
+                    chunkPlainSize: enc.chunkPlainSize,
+                    expectedSize: item.fileSize ?? null,
+                  });
+                } else if (enc) {
+                  throw new Error(`Unknown encryption algorithm '${enc.algo}'. Update VORP.`);
+                } else {
+                  path = await invoke<string>("download_streamed", { url: previewUrl, fileName, expectedSize: item.fileSize ?? null });
+                }
+                return { path, fileName, encrypted: Boolean(enc) };
+              },
+              (path, fileName) => {
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+                return unpackReceivedFolder(path, fileName, invoke);
+              },
+              async () => {
+                if (pending !== pendingQueueReceivesRef.current) throw new Error("Queue session ended");
+                const acceptRes = await api(`/queue/${item.queueId}/accept`, { method: "POST" });
+                if (!acceptRes.ok) {
+                  const body = await acceptRes.text().catch(() => "");
+                  throw new Error(`accept ${acceptRes.status}: ${body || acceptRes.statusText}`);
+                }
+              },
+            );
+            if (pending !== pendingQueueReceivesRef.current) return false;
+            completed.add(item.queueId);
+            transferDelivered(logId, { path: encrypted ? "prestage" : "queue" });
             emitReceiveState(senderId, item.queueId, "done", 100, `Got ${fileName}`, fileName, item.fileSize);
-            // Packed folder arriving via the queue (big archive / offline
-            // recipient): unpack into a tree, then announce once.
-            const unpackedQ = await unpackReceivedFolder(savedPath, fileName);
             if (unpackedQ) {
               if (!isFirstLoad) notify("VORP", `Got ${unpackedQ.folderName} (${unpackedQ.fileCount} file${unpackedQ.fileCount === 1 ? "" : "s"}) from ${item.senderUsername}`);
             } else if (item.folderId) {
@@ -3053,18 +3036,26 @@ function App() {
               showToast(`Got ${fileName} from ${item.senderUsername}`);
               notify("VORP", `Got ${fileName} from ${item.senderUsername}`);
             }
+            return true;
           } catch (e) {
-            transferFailed(logId, "queue download", e);
-            emitReceiveState(senderId, item.queueId, "error", 0, `Couldn't receive ${item.fileName}`, item.fileName, item.fileSize);
-            console.warn(`[queue] download failed for "${item.fileName}" (queueId=${item.queueId}), will retry next poll:`, e);
+            transferFailed(logId, "queue receive", e);
+            if (pending === pendingQueueReceivesRef.current) {
+              const message = pending.get(item.queueId)?.status === "ready"
+                ? `Saved ${item.fileName}, but couldn't confirm receipt`
+                : `Couldn't receive ${item.fileName}`;
+              emitReceiveState(senderId, item.queueId, "error", 0, message, item.fileName, item.fileSize);
+              if (retryQueueId || pending.get(item.queueId)?.status === "saved") showToast(message);
+            }
+            console.warn(`[queue] receive failed for "${item.fileName}" (queueId=${item.queueId}):`, e);
+            return false;
           } finally {
-            // Release the in-flight claim. Successful items are also in
-            // downloadedQueueIdsRef so they won't be retried; failed ones
-            // become eligible again on the next poll (self-healing).
-            downloadingQueueIdsRef.current.delete(item.queueId);
+            inFlight.delete(item.queueId);
           }
         }));
-        loadQueue();
+        if (outcomes.some(Boolean) && pending === pendingQueueReceivesRef.current) {
+          setQueueItems(items => items.filter(item => !completed.has(item.queueId)));
+          void loadQueue();
+        }
       }
     } catch {}
   }, []);
@@ -4327,12 +4318,16 @@ function App() {
     setIncomingFlow(null);
     notifiedQueueIdsRef.current.clear();
     notifiedFolderIdsRef.current.clear();
-    downloadedQueueIdsRef.current.clear();
+    downloadedQueueIdsRef.current = new Set();
+    downloadingQueueIdsRef.current = new Set();
+    pendingQueueReceivesRef.current = new Map();
     queueFirstLoadRef.current = true;
     trayDotRef.current = null;
     if (IS_TAURI_EARLY) {
       (window as any).__TAURI_INTERNALS__?.invoke("set_tray_dot", { dot: false }).catch(() => {});
-      (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: 0 }).catch(() => {});
+      if (HAS_WINDOWS_INTEGRATIONS) {
+        (window as any).__TAURI_INTERNALS__?.invoke("set_taskbar_overlay", { count: 0 }).catch(() => {});
+      }
     }
     setUser(null);
     setView("home");
@@ -5932,10 +5927,11 @@ function App() {
   sendDroppedPathToFriendRef.current = sendDroppedPathToFriend;
 
   // ---- Inbox ----
-  // /accept returns a presigned download URL AND deletes the queue row
-  // server-side. downloadBlob writes into ~/VORP/ via vorp_save_dir().
-  // No cloud-vault round-trip — that flow was removed in v0.6.27.
   const handleQueueAccept = async (queueId: string) => {
+    if (IS_TAURI_EARLY) {
+      await loadQueue(queueId);
+      return;
+    }
     try {
       const res = await api(`/queue/${queueId}/accept`, { method: "POST" });
       const data = await res.json();
@@ -5949,19 +5945,32 @@ function App() {
     }
   };
 
-  const handleQueueDecline = async (queueId: string) => {
-    await api(`/queue/${queueId}/decline`, { method: "POST" });
-    loadQueue();
-  };
-
-  const handleQueueSaveToVault = async (queueId: string) => {
+  const removeQueueItem = async (queueId: string, action: "decline" | "save-to-vault") => {
+    const inFlight = downloadingQueueIdsRef.current;
+    const completed = downloadedQueueIdsRef.current;
+    const pending = pendingQueueReceivesRef.current;
+    if (completed.has(queueId)) return;
+    if (inFlight.has(queueId)) {
+      showToast("This item is still being received");
+      return;
+    }
+    inFlight.add(queueId);
     try {
-      const res = await api(`/queue/${queueId}/save-to-vault`, { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      loadQueue();
-    } catch (err: any) {
-      alert(err.message || "Couldn't save to your VORP folder");
+      const res = await api(`/queue/${queueId}/${action}`, { method: "POST" });
+      if (pending !== pendingQueueReceivesRef.current) return;
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error);
+      }
+      completed.add(queueId);
+      pending.delete(queueId);
+      void loadQueue();
+    } catch (error) {
+      if (pending === pendingQueueReceivesRef.current) {
+        showToast(error instanceof Error && error.message ? error.message : "Couldn't update the inbox");
+      }
+    } finally {
+      inFlight.delete(queueId);
     }
   };
 
@@ -7103,6 +7112,10 @@ function App() {
               // no backend change). Route it to the terminal panel — the
               // file-accept UI must never see it.
               if (msg.mimeType === TERM_MIME) {
+                if (!HAS_WINDOWS_INTEGRATIONS) {
+                  declineFlow();
+                  break;
+                }
                 setTermInvite({ roomId: msg.roomId, senderId: fromFriend.friendId, senderName, title: typeof msg.fileName === "string" && msg.fileName ? msg.fileName.slice(0, 120) : "Shared terminal" });
                 break;
               }
@@ -7189,18 +7202,18 @@ function App() {
                 const dataB64 = msg.dataB64 as string | undefined;
                 if (!fileName || !dataB64) return;
                 const logId = startTransferLog({ direction: "receive", peer: fromUsername, fileName, fileSize, path: "small-file-ws", stage: "decoding small-file" });
+                const sink = IS_TAURI_EARLY ? makeTauriRecvSink() : null;
                 try {
                   const binStr = atob(dataB64);
                   const bytes = new Uint8Array(binStr.length);
                   for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
                   let smallSavedPath = "";
-                  if (IS_TAURI_EARLY) {
-                    const sink = makeTauriRecvSink();
+                  if (sink) {
                     await sink.setup({ fileName, fileSize: fileSize || bytes.byteLength, totalChunks: 1, chunkSize: bytes.byteLength });
                     await sink.write(0, bytes.buffer);
-                    await sink.close();
-                    smallSavedPath = sink.savedPath;
+                    smallSavedPath = await sink.close();
                   }
+                  const unpackedS = sink ? await unpackReceivedFolder(smallSavedPath, fileName) : null;
                   try {
                     if (fromUserId) {
                       await api("/transfers", {
@@ -7215,8 +7228,6 @@ function App() {
                       loadHistory();
                     }
                   } catch {}
-                  // A tiny folder archive can ride this fast-path too — unpack it.
-                  const unpackedS = await unpackReceivedFolder(smallSavedPath, fileName);
                   if (unpackedS) {
                     notify("VORP", `Got ${unpackedS.folderName} (${unpackedS.fileCount} file${unpackedS.fileCount === 1 ? "" : "s"}) from ${fromUsername}`);
                   } else {
@@ -7226,7 +7237,9 @@ function App() {
                   transferDelivered(logId, { path: "small-file-ws" });
                   console.log(`[small-file-ws] received ${fileName} (${bytes.byteLength}B) from ${fromUsername}`);
                 } catch (e) {
+                  await sink?.abort();
                   transferFailed(logId, "small-file-ws receive", e);
+                  showToast(`Couldn't receive ${fileName}`);
                   console.warn("[small-file-ws] receive failed:", e);
                 }
               })();
@@ -8026,29 +8039,6 @@ function App() {
     });
   };
 
-  // A folder arrives as ONE packed `.vorpfolder` archive (see Rust
-  // folder_archive). When such a file lands, unpack it into ~/VORP/<folder>/
-  // and delete the archive, so the user sees the folder tree, not a blob.
-  // Returns the friendly folder name + file count for the notification, or
-  // null if this wasn't an archive / unpack failed (caller falls back to
-  // treating it as a normal file).
-  const FOLDER_ARCHIVE_EXT = ".vorpfolder";
-  const isFolderArchive = (name: string) => name.toLowerCase().endsWith(FOLDER_ARCHIVE_EXT);
-  const unpackReceivedFolder = async (archivePath: string, receivedName: string): Promise<{ folderName: string; fileCount: number } | null> => {
-    if (!IS_TAURI_EARLY || !archivePath || !isFolderArchive(receivedName)) return null;
-    const folderName = receivedName.slice(0, -FOLDER_ARCHIVE_EXT.length) || "folder";
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const res = await invoke<{ destDir: string; fileCount: number }>("unpack_folder", { archivePath, folderName });
-      // The archive was a transport wrapper, not a real download — remove it.
-      try { await invoke("remove_temp_archive", { path: archivePath }); } catch {}
-      return { folderName, fileCount: res.fileCount };
-    } catch (e) {
-      console.warn("[folder] unpack failed:", e);
-      return null;
-    }
-  };
-
   const handleFlowAccept = async () => {
     if (!incomingFlow || !user) return;
     const { roomId, senderId, senderName, fileName, fileSize, mimeType, folder } = incomingFlow;
@@ -8223,6 +8213,7 @@ function App() {
         receivedSize = data.byteLength;
         receivedName = meta.name;
       }
+      const unpacked = IS_TAURI_EARLY ? await unpackReceivedFolder(receivedPath, receivedName) : null;
       track("receive_completed", { source: "flow", size: receivedSize });
       // Record for activity history (receiver POV). senderId is the user
       // who sent us the file; we store it as receiverId on our own record
@@ -8241,8 +8232,6 @@ function App() {
       } catch {}
 
       transferDelivered(logId, { path: "cold-p2p", peer: senderName });
-      // Packed folder (new sender): one transfer → unpack into a tree.
-      const unpacked = await unpackReceivedFolder(receivedPath, receivedName);
       if (unpacked) {
         setFlowState({ phase: "done", fileName: unpacked.folderName });
         notify("VORP", `Got ${unpacked.folderName} (${unpacked.fileCount} file${unpacked.fileCount === 1 ? "" : "s"}) from ${senderName}`);
@@ -8313,7 +8302,7 @@ function App() {
       return;
     }
     notify("VORP", `${incomingFlow.senderName} is sending you ${prettyTransferName(incomingFlow.fileName)}`);
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     const senderFriend = friends.find(f => f.friendId === incomingFlow.senderId);
     const avatarUrl = senderFriend?.profilePicUrl || null;
     (window as any).__TAURI_INTERNALS__?.invoke("show_incoming_file_toast_cmd", {
@@ -8333,7 +8322,7 @@ function App() {
   // Re-attach when incomingFlow changes so the listener closure sees
   // the live request instead of a stale snapshot.
   useEffect(() => {
-    if (!IS_TAURI) return;
+    if (!HAS_WINDOWS_INTEGRATIONS) return;
     let off: (() => void) | null = null;
     let offDisposed = false; // listen() resolves async; don't leak if cleaned up first
     import("@tauri-apps/api/event").then(({ listen }) => {
@@ -8933,14 +8922,14 @@ function App() {
                     </div>
                     <div className="inbox-actions">
                       <button className="btn btn-primary" onClick={() => handleQueueAccept(item.queueId)} style={{ padding: "6px 14px", fontSize: 11 }}>Accept</button>
-                      <button className="btn btn-ghost" onClick={() => handleQueueSaveToVault(item.queueId)} style={{ padding: "6px 10px", fontSize: 11 }}>{Icons.vault}</button>
-                      <button className="btn btn-ghost" onClick={() => handleQueueDecline(item.queueId)} style={{ padding: "6px 10px", fontSize: 11, color: "var(--danger)" }}>Decline</button>
+                      <button className="btn btn-ghost" onClick={() => removeQueueItem(item.queueId, "save-to-vault")} style={{ padding: "6px 10px", fontSize: 11 }}>{Icons.vault}</button>
+                      <button className="btn btn-ghost" onClick={() => removeQueueItem(item.queueId, "decline")} style={{ padding: "6px 10px", fontSize: 11, color: "var(--danger)" }}>Decline</button>
                     </div>
                   </div>
                 ))}
                 </div>
               )}
-              <button className="btn btn-ghost" onClick={loadQueue} style={{ marginTop: 8, width: "100%" }}>Refresh</button>
+              <button className="btn btn-ghost" onClick={() => void loadQueue()} style={{ marginTop: 8, width: "100%" }}>Refresh</button>
             </div>
           </main>
       );
@@ -9604,7 +9593,7 @@ function App() {
         setQuickSendIds(updated);
         localStorage.setItem("vorp_quick_send", JSON.stringify(updated));
         // Update Windows right-click menu with new friends list
-        if (IS_TAURI) {
+        if (HAS_WINDOWS_INTEGRATIONS) {
           const friendData = updated
             .map(id => acceptedFriends.find(f => f.friendId === id))
             .filter(Boolean)
@@ -9762,7 +9751,9 @@ function App() {
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 13 }}>VORP {appVersion ? `v${appVersion}` : ""}</div>
                       <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
-                        {updateStatus === "idle" && "Click to check for updates"}
+                        {updateStatus === "idle" && (HAS_WINDOWS_INTEGRATIONS
+                          ? "Click to check for updates"
+                          : "In-app updates are unavailable on this platform")}
                         {updateStatus === "checking" && "Checking…"}
                         {updateStatus === "up-to-date" && "You're on the latest version"}
                         {updateStatus === "downloading" && `Downloading v${updateVersion}…`}
@@ -9772,12 +9763,12 @@ function App() {
                     </div>
                     <button
                       onClick={runUpdateCheck}
-                      disabled={updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready"}
+                      disabled={!HAS_WINDOWS_INTEGRATIONS || updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "ready"}
                       style={{
                         padding: "8px 14px", fontSize: 12, fontWeight: 500,
                         background: "rgba(255,255,255,0.06)",
                         color: "#fff", border: "1px solid rgba(255,255,255,0.1)",
-                        borderRadius: 8, cursor: updateStatus === "idle" || updateStatus === "up-to-date" || updateStatus === "error" ? "pointer" : "not-allowed",
+                        borderRadius: 8, cursor: HAS_WINDOWS_INTEGRATIONS && (updateStatus === "idle" || updateStatus === "up-to-date" || updateStatus === "error") ? "pointer" : "not-allowed",
                         opacity: updateStatus === "checking" || updateStatus === "downloading" ? 0.6 : 1,
                         whiteSpace: "nowrap",
                       }}
@@ -10003,7 +9994,7 @@ function App() {
                       <div>
                         <div style={{ fontSize: 13 }}>Open VORP folder</div>
                         <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
-                          Show your VORP folder in File Explorer
+                          {HAS_WINDOWS_INTEGRATIONS ? "Show your VORP folder in File Explorer" : "Show your VORP folder"}
                         </div>
                       </div>
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M9 18l6-6-6-6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
@@ -10455,7 +10446,7 @@ function App() {
                   <img src="/logo-mark.png" alt="VORP" className="vorp-logo-img" />
                 </button>
                 <div className="vorp-header-actions">
-                  <button
+                  {HAS_WINDOWS_INTEGRATIONS && <button
                     className="vorp-icon-btn"
                     onClick={() => openTermStart()}
                     title="Shared terminal"
@@ -10465,7 +10456,7 @@ function App() {
                       <rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" strokeWidth="1.5"/>
                       <path d="M7 9l3 3-3 3M12.5 15H17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
                     </svg>
-                  </button>
+                  </button>}
                   <button
                     className="vorp-icon-btn"
                     onClick={async () => {
@@ -11017,8 +11008,9 @@ function App() {
                     >
                       paste
                     </span>
-                    , drop files, and right-click<br />
-                    files in File Explorer
+                    {HAS_WINDOWS_INTEGRATIONS
+                      ? <>, drop files, and right-click<br />files in File Explorer</>
+                      : " and drop files"}
                   </div>
                 </motion.div>
               ) : view === "send" || view === "receive" ? (
@@ -11458,30 +11450,27 @@ function App() {
                 Welcome to VORP
               </div>
               <div style={{ fontSize: 13, color: "rgba(255,255,255,0.55)", marginBottom: 22, lineHeight: 1.55 }}>
-                Three ways to send a file. Pick whichever fits the moment.
+                Pick the way to send a file that fits the moment.
               </div>
 
               {[
                 {
-                  num: "1",
                   title: "Drop on a contact",
                   body: "Add a friend by username, then drag a file onto them. Direct peer-to-peer, any size.",
                 },
-                {
-                  num: "2",
+                ...(HAS_WINDOWS_INTEGRATIONS ? [{
                   title: "Right-click in File Explorer",
                   body: "Windows shortcut: VORP → Send to Friend, or Create Link to share with anyone.",
-                },
+                }] : []),
                 {
-                  num: "3",
                   title: "Receive with code",
                   body: "Someone sent you something? Click \"Receive with code\" and paste it.",
                 },
-              ].map((step) => (
-                <div key={step.num} style={{
+              ].map((step, index) => (
+                <div key={step.title} style={{
                   display: "flex", gap: 14, alignItems: "flex-start",
                   padding: "14px 0",
-                  borderTop: step.num === "1" ? "1px solid rgba(255,255,255,0.05)" : undefined,
+                  borderTop: index === 0 ? "1px solid rgba(255,255,255,0.05)" : undefined,
                   borderBottom: "1px solid rgba(255,255,255,0.05)",
                 }}>
                   <div style={{
@@ -11490,7 +11479,7 @@ function App() {
                     display: "flex", alignItems: "center", justifyContent: "center",
                     fontSize: 12, fontWeight: 600, color: "rgba(255,255,255,0.8)",
                     flexShrink: 0, marginTop: 1,
-                  }}>{step.num}</div>
+                  }}>{index + 1}</div>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 3 }}>{step.title}</div>
                     <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 1.5 }}>{step.body}</div>
@@ -12088,7 +12077,7 @@ function App() {
 
         {/* Shared terminal: control card, start dialog and invite popup.
             The terminal itself is a real terminal window on each desktop. */}
-        {createPortal(
+        {HAS_WINDOWS_INTEGRATIONS && createPortal(
           <TermSessionPanel
             deps={{
               ws: () => flowWsRef.current,

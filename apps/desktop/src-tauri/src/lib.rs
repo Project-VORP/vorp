@@ -161,10 +161,6 @@ fn write_clipboard(text: String) -> Result<(), String> {
     ctx.set_text(text).map_err(|e| e.to_string())
 }
 
-// Cross-platform shim for the interactive toast. The real impl lives
-// in toast.rs and is Windows-only — WinRT bindings don't exist on
-// macOS / Linux. Other platforms get a silent no-op so the JS caller
-// doesn't have to branch by OS; it just invokes and ignores Err.
 #[tauri::command]
 fn show_incoming_file_toast_cmd(
     sender_name: String,
@@ -179,7 +175,7 @@ fn show_incoming_file_toast_cmd(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (sender_name, file_name, transfer_id, avatar_url);
-        Ok(())
+        Err("Interactive transfer notifications are only available on Windows".into())
     }
 }
 
@@ -226,8 +222,6 @@ async fn show_send_popup(app: tauri::AppHandle) -> Result<(), String> {
     let w = match app.get_webview_window("send-popup") {
         Some(w) => w,
         None => {
-            // Mirror the tauri.conf.json declaration. Logical 320x96, no
-            // decorations, transparent, always-on-top, skip taskbar.
             let builder = tauri::webview::WebviewWindowBuilder::new(
                 &app,
                 "send-popup",
@@ -239,13 +233,14 @@ async fn show_send_popup(app: tauri::AppHandle) -> Result<(), String> {
             .maximizable(false)
             .minimizable(false)
             .fullscreen(false)
-            .transparent(true)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .focused(false)
             .shadow(false)
             .visible(false);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.transparent(true);
             builder.build().map_err(|e| format!("send-popup build failed: {e}"))?
         }
     };
@@ -667,10 +662,18 @@ fn reveal_in_folder(p: &std::path::Path) -> Result<(), String> {
     std::process::Command::new("xdg-open").arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Open a file with its default app (workspace files). Only files in the
-/// receive folder or ones the person picked/dropped this session; any file
-/// not on the safe-to-open allowlist is revealed in its folder instead of
-/// launched. Folders open as before. Returns "opened" or "revealed".
+fn should_reveal_path(p: &std::path::Path) -> bool {
+    if p.is_file() {
+        !is_safe_to_open(p)
+    } else {
+        // A macOS directory can be an app bundle, so reveal directories
+        // there instead of letting `open` launch them.
+        cfg!(target_os = "macos")
+    }
+}
+
+/// Open or reveal a workspace, received, or user-selected path.
+/// Returns "opened" or "revealed".
 #[tauri::command(async)]
 fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     let p = std::path::Path::new(&path);
@@ -678,7 +681,7 @@ fn open_path(app: tauri::AppHandle, path: String) -> Result<String, String> {
     if !open_allowed(&app, p) {
         return Err("VORP can only open files in your VORP folder or files you picked".into());
     }
-    if p.is_file() && !is_safe_to_open(p) {
+    if should_reveal_path(p) {
         reveal_in_folder(p)?;
         return Ok("revealed".into());
     }
@@ -705,22 +708,30 @@ async fn download_to_temp(url: String, file_name: String) -> Result<String, Stri
     }
     let dest = std::env::temp_dir().join(sanitize_segment(leaf));
     let file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-    if let Err(e) = stream_url_to_file(&url, file).await {
+    if let Err(e) = stream_url_to_file(&url, file, None).await {
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
-    util::mark_downloaded(&dest);
+    util::mark_downloaded_checked(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
 /// Stream a URL's body into `file` (resuming dropped connections with HTTP
 /// Range), then flush + fsync. Peak memory is one network chunk.
-async fn stream_url_to_file(url: &str, std_file: std::fs::File) -> Result<(), String> {
+async fn stream_url_to_file(url: &str, std_file: std::fs::File, expected_size: Option<u64>) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let mut get = util::ResumableGet::start(url).await?;
     let mut file = tokio::fs::File::from_std(std_file);
+    let mut received = 0u64;
     while let Some(bytes) = get.next_chunk().await? {
+        received += bytes.len() as u64;
+        if expected_size.is_some_and(|size| received > size) {
+            return Err("Download exceeds the announced file size".into());
+        }
         file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    }
+    if expected_size.is_some_and(|size| received != size) {
+        return Err("Download ended before the announced file size".into());
     }
     file.flush().await.map_err(|e| e.to_string())?;
     file.sync_all().await.map_err(|e| e.to_string())?;
@@ -728,46 +739,57 @@ async fn stream_url_to_file(url: &str, std_file: std::fs::File) -> Result<(), St
 }
 
 /// Path to the persisted "receive folder" override. One line of text =
-/// absolute path. If the file exists and points to an existing
-/// directory, vorp_save_dir() returns that. Otherwise it falls back to
-/// the default $HOME/VORP. Living in the config dir means it survives
-/// reinstalls and is per-user on shared machines.
+/// absolute path.
 fn receive_folder_config_path() -> Option<std::path::PathBuf> {
     let dir = dirs::config_dir()?.join("vorp");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("receive-folder.txt"))
 }
 
-/// Resolve the user's receive folder. Honors a persisted override if
-/// set + still valid, otherwise auto-creates $HOME/VORP. Everything
-/// VORP writes to disk on receive — P2P blobs, queue downloads,
-/// drop-link downloads — goes here.
-pub fn vorp_save_dir() -> Result<std::path::PathBuf, String> {
-    // Override path takes precedence ONLY if it exists on disk. We don't
-    // auto-create a user-chosen folder — if they pointed at a path that
-    // got deleted, fall back to the default rather than re-creating
-    // their old folder in some unexpected place.
-    if let Some(cfg) = receive_folder_config_path() {
-        if let Ok(s) = std::fs::read_to_string(&cfg) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                let p = std::path::PathBuf::from(trimmed);
-                if p.is_dir() {
-                    return Ok(p);
-                }
+fn configured_receive_folder(cfg: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    match std::fs::read_to_string(cfg) {
+        Ok(path) if !path.trim().is_empty() => {
+            let path = std::path::PathBuf::from(path.trim());
+            #[cfg(target_os = "macos")]
+            {
+                open_receive_dir(&path)
+                    .map_err(|e| format!("Receive folder unavailable ({}): {e}", path.display()))?;
+                Ok(Some(path))
             }
+            #[cfg(not(target_os = "macos"))]
+            Ok(path.is_dir().then_some(path))
+        }
+        #[cfg(target_os = "macos")]
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Could not read the receive folder setting: {e}"))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Resolve the persisted receive folder or create the default $HOME/VORP.
+pub fn vorp_save_dir() -> Result<std::path::PathBuf, String> {
+    if let Some(cfg) = receive_folder_config_path() {
+        if let Some(path) = configured_receive_folder(&cfg)? {
+            return Ok(path);
         }
     }
-    // Default: $HOME/VORP, auto-create.
+
     let home = dirs::home_dir().ok_or_else(|| "home dir unavailable".to_string())?;
     let folder = home.join("VORP");
+    #[cfg(target_os = "macos")]
+    {
+        let home = open_receive_dir(&home).map_err(|e| e.to_string())?;
+        open_receive_child_dir(&home, std::ffi::OsStr::new("VORP"), true)
+            .map_err(|e| format!("Receive folder unavailable ({}): {e}", folder.display()))?;
+    }
+    #[cfg(not(target_os = "macos"))]
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     Ok(folder)
 }
 
 /// Return the current effective receive folder so the UI can render it
-/// in Settings without re-deriving the logic. Mirrors vorp_save_dir()
-/// exactly — same fallback rules.
+/// in Settings without re-deriving the logic.
 #[tauri::command]
 fn get_receive_folder() -> Result<String, String> {
     let dir = vorp_save_dir()?;
@@ -783,7 +805,13 @@ fn set_receive_folder(app: tauri::AppHandle, path: String) -> Result<String, Str
     let cfg = receive_folder_config_path().ok_or_else(|| "config dir unavailable".to_string())?;
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
-        let _ = std::fs::remove_file(&cfg);
+        match std::fs::remove_file(&cfg) {
+            Ok(()) => {}
+            Err(e) if cfg!(target_os = "macos") && e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e.to_string());
+            }
+            Err(_) => {}
+        }
     } else {
         let p = std::path::PathBuf::from(&trimmed);
         if !p.is_dir() {
@@ -796,7 +824,14 @@ fn set_receive_folder(app: tauri::AppHandle, path: String) -> Result<String, Str
         if !app.try_fs_scope().map(|s| s.is_allowed(&p)).unwrap_or(false) {
             return Err("pick the folder with the folder picker".into());
         }
-        std::fs::write(&cfg, &trimmed).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let trimmed = {
+            let resolved = p.canonicalize().map_err(|e| e.to_string())?;
+            open_receive_dir(&resolved).map_err(|e| e.to_string())?;
+            resolved.into_os_string().into_string()
+                .map_err(|_| "Receive folder path is not valid UTF-8".to_string())?
+        };
+        std::fs::write(&cfg, trimmed).map_err(|e| e.to_string())?;
     }
     let effective = vorp_save_dir()?;
     Ok(effective.to_string_lossy().to_string())
@@ -818,7 +853,7 @@ fn save_received_file(file_name: String, data: Vec<u8>) -> Result<String, String
         return Err(e.to_string());
     }
     drop(file);
-    util::mark_downloaded(&dest);
+    util::finish_download(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -826,80 +861,215 @@ fn save_received_file(file_name: String, data: Vec<u8>) -> Result<String, String
 // transfer, writes chunks at offsets via raw-binary IPC as they arrive
 // off the wire, and closes when DONE. The full file is never held in
 // JS memory — peak memory is one chunk (~256 KB) plus IPC framing.
-static RECV_FILES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::fs::File>>> =
-    std::sync::OnceLock::new();
-fn recv_files() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::fs::File>> {
-    RECV_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct ReceiveHandle {
+    path: std::path::PathBuf,
+    // Close takes the file before syncing, leaving the name reserved until publish.
+    transfer: Option<ReceiveFile>,
 }
-// On-disk path per handle, so recv_abort can delete a failed/orphaned
-// receive's file. (A duplicate or dead transfer can open a handle, then
-// never deliver chunks — recv_abort lets the JS watchdog clean it up.)
-// Value = (path, expected total size).
-static RECV_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (std::path::PathBuf, u64)>>> =
-    std::sync::OnceLock::new();
-fn recv_paths() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (std::path::PathBuf, u64)>> {
-    RECV_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+
+struct ReceiveFile {
+    file: std::fs::File,
+    expected: u64,
+    written: std::collections::BTreeMap<u64, u64>,
+    #[cfg(target_os = "macos")]
+    stage: ReceiveStage,
 }
+
+fn recv_files() -> &'static std::sync::Mutex<std::collections::HashMap<u64, ReceiveHandle>> {
+    static FILES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, ReceiveHandle>>,
+    > = std::sync::OnceLock::new();
+    FILES.get_or_init(Default::default)
+}
+
 static RECV_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Resolve a unique destination path inside ~/VORP, suffixing " (2)", " (3)",
-/// ... if the original name is taken. Mirrors the rule used by save_received_file
-/// and download_to_downloads so naming is consistent across paths.
-///
-/// Accepts file_name with forward-slash subdir separators (e.g.
-/// "Trip2025/raw/IMG.dng") so unzipped folder sends land their files
-/// in the matching subdir. Rejects any segment that would escape ~/VORP
-/// (`..`, absolute paths, embedded backslashes) — the sender controls
-/// this string, so we treat it as untrusted. Collision-suffixing only
-/// applies to the LEAF; the parent subdir is created as-is, so a folder
-/// send merges into an existing same-named folder file-by-file.
-pub fn unique_dest_in_vorp(file_name: &str) -> Result<std::path::PathBuf, String> {
-    let dir = vorp_save_dir()?;
-    // Path-traversal guard. file_name comes from the wire and is untrusted.
+#[cfg(all(test, target_os = "macos"))]
+mod receive_path_tests {
+    use super::*;
+    use std::{fs, io::Write, os::unix::fs::symlink};
+
+    #[test]
+    fn receive_stays_in_selected_directory() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let selected = root.join("chosen");
+        fs::create_dir(&selected).unwrap();
+        let (mut file, path) = create_unique_in_dir(&selected, "album/photo.jpg").unwrap();
+        file.write_all(b"photo").unwrap();
+        assert_eq!(path, selected.join("album/photo.jpg"));
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+        util::verify_downloaded(&path).unwrap();
+
+        for invalid in ["/absolute", "../escape", "a/../escape", "a//empty", "a/./dot", "a\\b"] {
+            assert!(create_unique_in_dir(&selected, invalid).is_err(), "{invalid}");
+        }
+        symlink(&root, selected.join("link")).unwrap();
+        assert!(create_unique_in_dir(&selected, "link/escape").is_err());
+        assert!(!root.join("escape").exists());
+
+        for invalid in ["C:/drive", "a/invalid\0name", "a/trailing."] {
+            assert!(create_unique_in_dir(&selected, invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn receive_collision_preserves_original() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        fs::write(root.join("photo.jpg"), b"original").unwrap();
+        symlink(root.join("missing"), root.join("photo (2).jpg")).unwrap();
+
+        let (mut file, path) = create_unique_in_dir(&root, "photo.jpg").unwrap();
+        file.write_all(b"received").unwrap();
+        assert_eq!(path, root.join("photo (3).jpg"));
+        assert_eq!(fs::read(path).unwrap(), b"received");
+        assert_eq!(fs::read(root.join("photo.jpg")).unwrap(), b"original");
+        assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn macos_receive_rejects_low_disk_space() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        assert!(ensure_free_space(&root, u64::MAX)
+            .unwrap_err()
+            .contains("Not enough disk space"));
+    }
+
+    #[test]
+    fn configured_receive_folder_reports_lost_access() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let setting = root.join("receive-folder.txt");
+        assert_eq!(configured_receive_folder(&setting).unwrap(), None);
+
+        let chosen = root.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        fs::write(&setting, chosen.to_str().unwrap()).unwrap();
+        assert_eq!(configured_receive_folder(&setting).unwrap(), Some(chosen.clone()));
+
+        fs::remove_dir(&chosen).unwrap();
+        assert!(configured_receive_folder(&setting).is_err());
+        assert!(!chosen.exists());
+        symlink(&root, &chosen).unwrap();
+        assert!(configured_receive_folder(&setting).is_err());
+    }
+}
+
+/// Validate sender-provided names, including legacy slash-separated paths.
+fn receive_relative_path(file_name: &str) -> Result<std::path::PathBuf, String> {
     if file_name.is_empty() || file_name.contains('\\') || file_name.starts_with('/') {
         return Err(format!("Invalid file name: {}", file_name));
     }
+    let mut rel = std::path::PathBuf::new();
     for seg in file_name.split('/') {
         if seg.is_empty() || seg == ".." || seg == "." {
             return Err(format!("Invalid file name: {}", file_name));
         }
-    }
-    // Windows-specific escapes the checks above miss: "C:/x" or "C:x" is an
-    // absolute / drive-relative path that `dir.join` would follow straight
-    // out of ~/VORP, "a:b" writes an NTFS alternate stream, and CON/NUL/COM1
-    // open devices. Make every segment a plain, creatable file name.
-    let sanitized: Vec<String> = file_name.split('/').map(sanitize_segment).collect();
-    let sanitized = sanitized.join("/");
-    let rel = std::path::Path::new(&sanitized);
-    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(format!("Invalid file name: {}", file_name));
-    }
-    let parent = rel.parent();
-    let leaf = rel.file_name()
-        .ok_or_else(|| format!("Invalid file name: {}", file_name))?
-        .to_string_lossy()
-        .to_string();
-    let target_dir = match parent {
-        Some(p) if !p.as_os_str().is_empty() => dir.join(p),
-        _ => dir.clone(),
-    };
-    // Create any subfolders the sender included before opening the file.
-    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-
-    let mut dest = target_dir.join(&leaf);
-    if dest.exists() {
-        let stem = std::path::Path::new(&leaf)
-            .file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let ext = std::path::Path::new(&leaf)
-            .extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let mut i = 2;
-        loop {
-            dest = target_dir.join(format!("{} ({}){}", stem, i, ext));
-            if !dest.exists() { break; }
-            i += 1;
+        let safe = sanitize_segment(seg);
+        #[cfg(target_os = "macos")]
+        if safe != seg {
+            return Err(format!("Invalid file name: {}", file_name));
         }
+        rel.push(safe);
     }
-    Ok(dest)
+    Ok(rel)
+}
+
+fn receive_candidate(leaf: &str, attempt: usize) -> std::ffi::OsString {
+    if attempt == 0 {
+        return leaf.into();
+    }
+    let path = std::path::Path::new(leaf);
+    let mut candidate = path.file_stem().unwrap_or_default().to_os_string();
+    candidate.push(format!(" ({})", attempt + 1));
+    if let Some(ext) = path.extension() {
+        candidate.push(".");
+        candidate.push(ext);
+    }
+    candidate
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_dir(path: &std::path::Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::path::Component;
+
+    let relative = path.strip_prefix("/").map_err(|_| rustix::io::Errno::INVAL)?;
+    let mut fd = open("/", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        fd = open_receive_child_dir(&fd, name, false)?;
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_child_dir(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    create: bool,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) if create => {
+            match mkdirat(parent, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            openat(parent, name, flags, Mode::empty())
+        }
+        result => result,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn receive_parent_macos(
+    dir: &std::path::Path,
+    file_name: &str,
+) -> Result<(rustix::fd::OwnedFd, std::path::PathBuf, String), String> {
+    let rel = receive_relative_path(file_name)?;
+    let leaf = rel.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Invalid file name: {}", file_name))?;
+    let parent = rel.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let root = open_receive_dir(dir).map_err(|e| e.to_string())?;
+    let fd = open_receive_subdirs(root, parent).map_err(|e| e.to_string())?;
+    Ok((fd, dir.join(parent), leaf.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn open_receive_subdirs(
+    mut dir: rustix::fd::OwnedFd,
+    relative: &std::path::Path,
+) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(rustix::io::Errno::INVAL);
+        };
+        dir = open_receive_child_dir(&dir, name, true)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn create_receive_file_at(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> rustix::io::Result<std::fs::File> {
+    use rustix::fs::{openat, Mode, OFlags};
+
+    openat(
+        parent,
+        name,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ).map(std::fs::File::from)
 }
 
 /// Windows device names that can't be used as file names, with or without
@@ -943,16 +1113,43 @@ pub(crate) fn sanitize_segment(seg: &str) -> String {
     s
 }
 
-/// Like `unique_dest_in_vorp`, but also creates the file atomically
-/// (create_new), retrying with the next " (n)" suffix if another receive grabbed
-/// the same name between the existence check and the open. Plain
-/// create+truncate let two concurrent receives of "photo.jpg" write into the
-/// same file and clobber each other.
+/// Create a received file exclusively, suffixing only the leaf on collision.
 pub fn create_unique_in_vorp(file_name: &str) -> Result<(std::fs::File, std::path::PathBuf), String> {
-    for _ in 0..1000 {
-        let dest = unique_dest_in_vorp(file_name)?;
-        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dest) {
-            Ok(f) => return Ok((f, dest)),
+    create_unique_in_dir(&vorp_save_dir()?, file_name)
+}
+
+fn create_unique_in_dir(dir: &std::path::Path, file_name: &str) -> Result<(std::fs::File, std::path::PathBuf), String> {
+    #[cfg(target_os = "macos")]
+    let (parent, target_dir, leaf) = receive_parent_macos(dir, file_name)?;
+    #[cfg(not(target_os = "macos"))]
+    let (target_dir, leaf) = {
+        let rel = receive_relative_path(file_name)?;
+        let leaf = rel.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| format!("Invalid file name: {}", file_name))?;
+        let target_dir = dir.join(rel.parent().unwrap_or_else(|| std::path::Path::new("")));
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        (target_dir, leaf.to_string())
+    };
+
+    for attempt in 0..1000 {
+        let candidate = receive_candidate(&leaf, attempt);
+        let dest = target_dir.join(&candidate);
+        #[cfg(target_os = "macos")]
+        let file = create_receive_file_at(&parent, &candidate).map_err(std::io::Error::from);
+        #[cfg(not(target_os = "macos"))]
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dest);
+        match file {
+            Ok(f) => {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = util::mark_downloaded_checked(&dest) {
+                    if ReceiveStage::check_entry(&parent, &candidate, &f).is_ok() {
+                        rustix::fs::unlinkat(&parent, &candidate, rustix::fs::AtFlags::empty())
+                            .map_err(|e| format!("{error}; could not remove empty file: {e}"))?;
+                    }
+                    return Err(error);
+                }
+                return Ok((f, dest));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -994,26 +1191,45 @@ fn free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
     if root.as_os_str().is_empty() { return None; }
     query(root.as_os_str())
 }
-#[cfg(not(target_os = "windows"))]
-fn free_disk_bytes(_dir: &std::path::Path) -> Option<u64> { None }
+#[cfg(target_os = "macos")]
+fn ensure_free_space_at(dir: impl rustix::fd::AsFd, needed: u64) -> Result<(), String> {
+    let stat = rustix::fs::fstatvfs(dir)
+        .map_err(|e| format!("Could not check available disk space: {e}"))?;
+    check_free_space(stat.f_bavail.saturating_mul(stat.f_frsize), needed)
+}
 
-/// Err with a user-facing message if `needed` bytes (plus a little OS
-/// headroom) won't fit on the volume holding `dir`. Unknown free space
-/// (non-Windows, query failure) passes — same policy recv_open always had.
+/// Check usable capacity on the volume holding `dir`.
 pub(crate) fn ensure_free_space(dir: &std::path::Path, needed: u64) -> Result<(), String> {
-    if let Some(free) = free_disk_bytes(dir) {
-        let headroom: u64 = 256 * 1024 * 1024;
-        if needed.saturating_add(headroom) > free {
-            return Err(format!(
-                "Not enough disk space: this file needs {} but only {} is free",
-                human_bytes(needed),
-                human_bytes(free)
-            ));
-        }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = open_receive_dir(dir).map_err(|e| e.to_string())?;
+        ensure_free_space_at(dir, needed)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        free_disk_bytes(dir).map_or(Ok(()), |free| check_free_space(free, needed))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (dir, needed);
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn check_free_space(free: u64, needed: u64) -> Result<(), String> {
+    let headroom = 256 * 1024 * 1024;
+    if needed.saturating_add(headroom) > free {
+        return Err(format!(
+            "Not enough disk space: this file needs {} but only {} is free",
+            human_bytes(needed),
+            human_bytes(free)
+        ));
     }
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn human_bytes(n: u64) -> String {
     const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
@@ -1025,66 +1241,105 @@ fn human_bytes(n: u64) -> String {
 /// Keep the computer from going to sleep while a transfer runs (a 99 TB send
 /// takes days). The display may still turn off. Call with false when done.
 #[tauri::command]
-fn keep_awake(on: bool) {
+fn keep_awake(on: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    unsafe {
+    {
+        use std::sync::mpsc::{self, Sender, SyncSender};
         use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
-        // Execution state is per thread, and Tauri commands may run on any
-        // thread, so set it on one long-lived dedicated thread instead.
-        static TX: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> = std::sync::OnceLock::new();
+
+        // Execution state is per-thread, so acquire and release on the same worker.
+        static TX: std::sync::OnceLock<Sender<(bool, SyncSender<bool>)>> = std::sync::OnceLock::new();
         let tx = TX.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, rx) = mpsc::channel::<(bool, SyncSender<bool>)>();
             std::thread::spawn(move || {
-                for want in rx {
-                    if want { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
-                    else { SetThreadExecutionState(ES_CONTINUOUS); }
+                for (want, reply) in rx {
+                    let state = if want { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+                    let previous = unsafe { SetThreadExecutionState(state) };
+                    let _ = reply.send(previous.0 != 0);
                 }
             });
             tx
         });
-        let _ = tx.send(on);
+        let (reply, result) = mpsc::sync_channel(1);
+        tx.send((on, reply)).map_err(|e| e.to_string())?;
+        if result.recv().map_err(|e| e.to_string())? {
+            Ok(())
+        } else {
+            Err("Windows could not change the system sleep state".into())
+        }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = on;
+    {
+        let _ = on;
+        Err("Transfer sleep inhibition is only available on Windows".into())
+    }
 }
 
 // `async` attribute: run off the main (UI) thread. Sync Tauri commands run on
 // the main thread, so every chunk write and the final fsync froze the window.
 #[tauri::command(async)]
 fn recv_open(file_name: String, total_size: u64) -> Result<serde_json::Value, String> {
-    // create_new under the hood: never truncates a file someone else (another
-    // concurrent receive) just created under the same name.
-    let (file, dest) = create_unique_in_vorp(&file_name)?;
-    // Refuse up front if the file can't fit, instead of failing hours or
-    // days into a huge transfer. Keeps a little headroom for the OS.
-    if let Some(dir) = dest.parent() {
-        if let Err(e) = ensure_free_space(dir, total_size) {
-            drop(file);
-            let _ = std::fs::remove_file(&dest);
-            return Err(e);
-        }
-    }
-    // NOTE: we deliberately do NOT pre-allocate with set_len(total_size).
-    // A receive that opens the handle but never gets chunks (a duplicate
-    // or dead transfer) would otherwise leave a full-size file of pure
-    // zeros that looks like a real download but won't open — the v0.8.9
-    // "8.9 MB zero PDF" bug. Chunks seek-write at their offset, so the
-    // file grows to the right size as data lands; an orphaned receive
-    // stays 0 bytes (and recv_abort deletes it). ENOSPC now surfaces on
-    // the first failing chunk write instead of up front, which is fine.
-    let id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    recv_files()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, file);
-    recv_paths()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(id, (dest.clone(), total_size));
+    let (id, dest) = open_receive_in_dir(&vorp_save_dir()?, &file_name, total_size)?;
     Ok(serde_json::json!({
         "handleId": id,
         "path": dest.to_string_lossy(),
     }))
+}
+
+fn open_receive_in_dir(
+    dir: &std::path::Path,
+    file_name: &str,
+    expected: u64,
+) -> Result<(u64, std::path::PathBuf), String> {
+    let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let (file, path, stage) = {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+
+        let (parent, parent_path, leaf) = receive_parent_macos(dir, file_name)?;
+        ensure_free_space_at(&parent, expected)?;
+        let mut available = None;
+        for attempt in 0..1000 {
+            let name = receive_candidate(&leaf, attempt);
+            let path = parent_path.join(&name);
+            if handles.values().any(|handle| handle.path == path) {
+                continue;
+            }
+            match statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => {
+                    available = Some(path);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let path = available.ok_or_else(|| format!("could not find a free name for {file_name}"))?;
+        let (file, stage) = ReceiveStage::create(parent)?;
+        (file, path, stage)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (file, path) = {
+        let (file, path) = create_unique_in_dir(dir, file_name)?;
+        if let Err(e) = ensure_free_space(path.parent().unwrap(), expected) {
+            drop(file);
+            let _ = util::remove_file_retry(&path);
+            return Err(e);
+        }
+        (file, path)
+    };
+
+    let transfer = ReceiveFile {
+        file,
+        expected,
+        written: Default::default(),
+        #[cfg(target_os = "macos")]
+        stage,
+    };
+    let id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    handles.insert(id, ReceiveHandle { path: path.clone(), transfer: Some(transfer) });
+    Ok((id, path))
 }
 
 /// Write a chunk of bytes to a previously-opened receive handle. The chunk
@@ -1113,79 +1368,206 @@ fn recv_write(req: tauri::ipc::Request<'_>) -> Result<(), String> {
     write_chunk_to_handle(handle_id, offset, bytes)
 }
 
-/// Pure helper extracted from recv_write so it can be exercised by unit
-/// tests without constructing a tauri::ipc::Request. Same locking + seek
-/// + write semantics; does NOT touch IPC.
 fn write_chunk_to_handle(handle_id: u64, offset: u64, bytes: &[u8]) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
-    // Never write past the size announced at open: a bad offset would grow a
-    // huge sparse file (or eat the disk) far beyond what the free-space check
-    // approved.
-    if let Ok(paths) = recv_paths().lock() {
-        if let Some((_, expected)) = paths.get(&handle_id) {
-            let end = offset.checked_add(bytes.len() as u64);
-            if end.map_or(true, |e| e > *expected) {
-                return Err(format!("recv_write: chunk at {} overruns file size {}", offset, expected));
+    let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+    let handle = handles
+        .get_mut(&handle_id)
+        .ok_or_else(|| format!("recv_write: invalid handle id {}", handle_id))?;
+    let transfer = handle.transfer.as_mut()
+        .ok_or_else(|| format!("recv_write: invalid handle id {}", handle_id))?;
+    let end = offset.checked_add(bytes.len() as u64)
+        .filter(|end| *end <= transfer.expected)
+        .ok_or_else(|| format!("recv_write: chunk at {offset} overruns file size {}", transfer.expected))?;
+    #[cfg(target_os = "macos")]
+    transfer.stage.validate(&handle.path, &transfer.file)?;
+    if !bytes.is_empty() {
+        transfer.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        transfer.file.write_all(bytes).map_err(|e| e.to_string())?;
+        transfer.record_write(offset, end);
+    }
+    Ok(())
+}
+
+impl ReceiveFile {
+    fn record_write(&mut self, mut start: u64, mut end: u64) {
+        // Length alone misses holes left by dropped out-of-order chunks.
+        if let Some((&prev_start, &prev_end)) = self.written.range(..start).next_back() {
+            if prev_end >= start {
+                start = prev_start;
+                end = end.max(prev_end);
+                self.written.remove(&prev_start);
+            }
+        }
+        while let Some((&next_start, &next_end)) = self.written.range(start..=end).next() {
+            end = end.max(next_end);
+            self.written.remove(&next_start);
+        }
+        self.written.insert(start, end);
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        use std::io::Write;
+        if (self.expected > 0 && self.written.get(&0) != Some(&self.expected))
+            || self.file.metadata().map_err(|e| e.to_string())?.len() != self.expected
+        {
+            return Err("Receive incomplete: missing file data".into());
+        }
+        self.file.flush().and_then(|_| self.file.sync_all()).map_err(|e| e.to_string())
+    }
+
+    fn discard(self, _path: &std::path::Path) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        return self.stage.discard(&self.file);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(self.file);
+            util::remove_file_retry(_path).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Flush a complete receive before publishing its final path.
+#[tauri::command(async)]
+fn recv_close(handle_id: u64) -> Result<(), String> {
+    let (path, mut transfer) = {
+        let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+        handles.get_mut(&handle_id)
+            .and_then(|handle| Some((handle.path.clone(), handle.transfer.take()?)))
+            .ok_or_else(|| format!("recv_close: invalid handle id {}", handle_id))?
+    };
+    let result = transfer.sync().and_then(|_| {
+        let mut handles = recv_files().lock().map_err(|e| e.to_string())?;
+        if handles.remove(&handle_id).is_none() {
+            return Err("Receive aborted before completion".into());
+        }
+        #[cfg(target_os = "macos")]
+        transfer.stage.publish(&path, &transfer.file)?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        let cleanup = transfer.discard(&path);
+        recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
+        cleanup.map_err(|e| format!("{error}; could not clean the partial receive: {e}"))?;
+        return Err(error);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(transfer);
+        util::mark_downloaded(&path);
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn recv_abort(handle_id: u64) -> Result<(), String> {
+    let handle = recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
+    if let Some(ReceiveHandle { path, transfer: Some(transfer) }) = handle {
+        transfer.discard(&path)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct ReceiveStage {
+    parent: rustix::fd::OwnedFd,
+    dir: rustix::fd::OwnedFd,
+    name: String,
+}
+
+#[cfg(target_os = "macos")]
+impl ReceiveStage {
+    const PARTIAL: &str = "partial";
+
+    fn create(parent: rustix::fd::OwnedFd) -> Result<(std::fs::File, Self), String> {
+        use rustix::fs::{mkdirat, Mode};
+
+        // Stage on the destination volume so publishing can be atomic.
+        let name = format!(".vorp-receive-{:032x}", rand::random::<u128>());
+        mkdirat(&parent, &name, Mode::RWXU).map_err(|e| e.to_string())?;
+        let dir = open_receive_child_dir(&parent, name.as_ref(), false).map_err(|e| e.to_string())?;
+        let stage = Self { parent, dir, name };
+        match create_receive_file_at(&stage.dir, Self::PARTIAL.as_ref()) {
+            Ok(file) => Ok((file, stage)),
+            Err(e) => {
+                let _ = stage.remove_dir();
+                Err(e.to_string())
             }
         }
     }
-    let mut guard = recv_files().lock().map_err(|e| e.to_string())?;
-    let file = guard
-        .get_mut(&handle_id)
-        .ok_or_else(|| format!("recv_write: invalid handle id {}", handle_id))?;
-    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    Ok(())
-}
 
-/// Flush + close a receive handle. After this returns the file on disk
-/// is durable. Returns the final on-disk path (echoed from recv_open's
-/// reservation, but resolved here in case the caller lost it).
-#[tauri::command(async)]
-fn recv_close(handle_id: u64) -> Result<(), String> {
-    let mut file = recv_files()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&handle_id)
-        .ok_or_else(|| format!("recv_close: invalid handle id {}", handle_id))?;
-    // The global lock is released here: sync_all on a big file can take many
-    // seconds, and holding the lock stalled every other receive's writes.
-    use std::io::Write;
-    file.flush().map_err(|e| e.to_string())?;
-    // Make sure the bytes are really on disk before we call it delivered.
-    file.sync_all().map_err(|e| e.to_string())?;
-    // A clean close means the transfer finished — keep the file and drop
-    // the path bookkeeping. If the file is somehow still empty, discard it
-    // rather than leave a 0-byte husk in ~/VORP.
-    drop(file);
-    let path = recv_paths().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    if let Some((p, expected)) = path {
-        // A genuinely empty file (expected 0 bytes) is a real delivery; only
-        // discard a 0-byte husk when data was expected.
-        let empty = std::fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(false);
-        if empty && expected > 0 {
-            let _ = util::remove_file_retry(&p);
-        } else {
-            util::mark_downloaded(&p);
+    fn same_inode(left: rustix::fs::Stat, right: rustix::fs::Stat) -> rustix::io::Result<()> {
+        if (left.st_dev, left.st_ino) != (right.st_dev, right.st_ino) {
+            return Err(rustix::io::Errno::STALE);
+        }
+        Ok(())
+    }
+
+    fn check_entry(
+        dir: impl rustix::fd::AsFd,
+        name: &std::ffi::OsStr,
+        expected: impl rustix::fd::AsFd,
+    ) -> rustix::io::Result<()> {
+        use rustix::fs::{fstat, statat, AtFlags};
+        Self::same_inode(statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?, fstat(expected)?)
+    }
+
+    fn check_parent(&self, path: &std::path::Path) -> rustix::io::Result<()> {
+        use rustix::fs::fstat;
+        let current = open_receive_dir(path.parent().unwrap())?;
+        Self::same_inode(fstat(current)?, fstat(&self.parent)?)
+    }
+
+    fn validate(&self, path: &std::path::Path, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{statat, AtFlags};
+        use rustix::io::Errno;
+
+        self.check_parent(path)
+            .and_then(|_| Self::check_entry(&self.parent, self.name.as_ref(), &self.dir))
+            .and_then(|_| Self::check_entry(&self.dir, Self::PARTIAL.as_ref(), file))
+            .map_err(|e| format!("Receive directory changed or is unavailable: {e}"))?;
+        match statat(&self.parent, path.file_name().unwrap(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(()),
+            Ok(_) => Err("The receive destination is now occupied".into()),
+            Err(e) => Err(format!("Receive destination is unavailable: {e}")),
         }
     }
-    Ok(())
-}
 
-/// Tear down a receive handle WITHOUT keeping the file — used when the JS
-/// side gives up on a stalled/duplicate transfer. Deletes the partial
-/// (usually 0-byte) file so a dead receive doesn't litter ~/VORP with a
-/// husk that looks like a real download.
-#[tauri::command(async)]
-fn recv_abort(handle_id: u64) -> Result<(), String> {
-    // Drop the file handle first so the delete isn't blocked on Windows.
-    let _ = recv_files().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    let path = recv_paths().lock().map_err(|e| e.to_string())?.remove(&handle_id);
-    if let Some((p, _)) = path {
-        // Retry: antivirus often still has the fresh file open.
-        let _ = util::remove_file_retry(&p);
+    fn publish(&self, path: &std::path::Path, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{renameat_with, RenameFlags};
+        self.validate(path, file)?;
+        let staged = path.parent().unwrap().join(&self.name).join(Self::PARTIAL);
+        util::mark_downloaded_checked(&staged)?;
+        self.validate(path, file)?;
+        let leaf = path.file_name().unwrap();
+        renameat_with(&self.dir, Self::PARTIAL, &self.parent, leaf, RenameFlags::NOREPLACE)
+            .map_err(|e| format!("Could not publish the received file: {e}"))?;
+        if let Err(e) = self.remove_dir() {
+            eprintln!("Could not remove the empty receive staging directory: {e}");
+        }
+        self.check_parent(path)
+            .and_then(|_| Self::check_entry(&self.parent, leaf, file))
+            .map_err(|e| format!("Receive destination changed during completion: {e}"))
     }
-    Ok(())
+
+    fn remove_dir(&self) -> rustix::io::Result<()> {
+        use rustix::fs::{unlinkat, AtFlags};
+        match Self::check_entry(&self.parent, self.name.as_ref(), &self.dir) {
+            Ok(()) => unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn discard(&self, file: &std::fs::File) -> Result<(), String> {
+        use rustix::fs::{unlinkat, AtFlags};
+        match Self::check_entry(&self.dir, Self::PARTIAL.as_ref(), file) {
+            Ok(()) => unlinkat(&self.dir, Self::PARTIAL, AtFlags::empty()),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e),
+        }.and_then(|_| self.remove_dir()).map_err(|e| e.to_string())
+    }
 }
 
 /// Stream-download a URL straight to ~/VORP/<file_name>. Peak memory is one
@@ -1193,15 +1575,15 @@ fn recv_abort(handle_id: u64) -> Result<(), String> {
 /// the current offset with an HTTP Range request (a few attempts) instead of
 /// failing the whole download.
 #[tauri::command]
-async fn download_streamed(url: String, file_name: String) -> Result<String, String> {
+async fn download_streamed(url: String, file_name: String, expected_size: Option<u64>) -> Result<String, String> {
     let (std_file, dest) = create_unique_in_vorp(&file_name)?;
     // On any failure, delete the partial instead of leaving a truncated file
     // in ~/VORP that looks like a finished download.
-    if let Err(e) = stream_url_to_file(&url, std_file).await {
+    if let Err(e) = stream_url_to_file(&url, std_file, expected_size).await {
         let _ = util::remove_file_retry(&dest);
         return Err(e);
     }
-    util::mark_downloaded(&dest);
+    util::finish_download(&dest)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -1212,7 +1594,7 @@ async fn download_streamed(url: String, file_name: String) -> Result<String, Str
 /// used to buffer the whole file in memory on the UI thread with a 30 s cap.
 #[tauri::command]
 async fn download_to_downloads(url: String, file_name: String) -> Result<String, String> {
-    download_streamed(url, file_name).await
+    download_streamed(url, file_name, None).await
 }
 
 /// Read/write the Windows startup registry key so VORP launches on login.
@@ -1237,14 +1619,20 @@ fn set_run_on_startup(enable: bool) -> Result<(), String> {
             .set_value("VORP", &command)
             .map_err(|e| e.to_string())?;
     } else {
-        let _ = run_key.delete_value("VORP"); // ignore error if not present
+        if let Err(error) = run_key.delete_value("VORP") {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.to_string());
+            }
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
 #[cfg(not(target_os = "windows"))]
-fn set_run_on_startup(_enable: bool) -> Result<(), String> { Ok(()) }
+fn set_run_on_startup(_enable: bool) -> Result<(), String> {
+    Err("Launch at login is only available on Windows".into())
+}
 
 #[tauri::command]
 #[cfg(target_os = "windows")]
@@ -1264,7 +1652,9 @@ fn get_run_on_startup() -> bool {
 
 #[tauri::command]
 #[cfg(not(target_os = "windows"))]
-fn get_run_on_startup() -> bool { false }
+fn get_run_on_startup() -> Result<bool, String> {
+    Err("Launch at login is only available on Windows".into())
+}
 
 /// Initialize the local VORP folder (~/VORP). v0.6.27 reverted the cloud
 /// projection (CfAPI sync root + placeholder fetching) — too many state
@@ -1283,11 +1673,17 @@ fn init_drive(token: String) -> Result<String, String> {
 fn refresh_drive() -> Result<u32, String> { Ok(0) }
 
 #[tauri::command]
-fn update_quick_send(friends: Vec<QuickSendEntry>) {
+fn update_quick_send(friends: Vec<QuickSendEntry>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let entries: Vec<(String, String)> = friends.into_iter().map(|f| (f.id, f.name)).collect();
         update_quick_send_registry(entries);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = friends;
+        Err("Explorer Quick Send is only available on Windows".into())
     }
 }
 
@@ -1481,8 +1877,12 @@ pub fn run() {
     // so a release-time assembly would partially fail.
     let _ = prestage_p2p::p2p_prestage_sweep_expired();
 
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .append_invoke_initialization_script("window.__VORP_WINDOWS_INTEGRATIONS__ = true;")
+        .plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_shell::init())
@@ -1730,13 +2130,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Read;
 
-    /// Open a temp file, register it in recv_files, write 256 KB chunks
-    /// in shuffled order (mirroring how the WebRTC engine delivers them),
-    /// flush + close, then read the file back and verify byte-for-byte.
-    /// Uses 8 MB total so the test stays fast — same plumbing handles
-    /// arbitrary size.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unsupported_desktop_operations_report_errors() {
+        assert!(set_run_on_startup(true).is_err());
+        assert!(set_run_on_startup(false).is_err());
+        assert!(get_run_on_startup().is_err());
+        assert!(keep_awake(true).is_err());
+        assert!(keep_awake(false).is_err());
+        assert!(term::term_open_viewer(String::new(), String::new(), 80, 24)
+            .unwrap_err().contains("only available on Windows"));
+        assert!(update_quick_send(Vec::new()).is_err());
+        assert!(show_incoming_file_toast_cmd(String::new(), String::new(), String::new(), None).is_err());
+    }
+
     #[test]
     fn streaming_write_assembles_correct_file_from_out_of_order_chunks() {
         const CHUNK: usize = 256 * 1024;
@@ -1752,20 +2161,8 @@ mod tests {
             }
         }
 
-        // Manually allocate a temp file and a fresh handle id, mirroring
-        // what recv_open does (minus the vorp_save_dir/path-uniquify dance).
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-streaming-test-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        file.set_len(TOTAL as u64).expect("set_len");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "shuffle.bin", TOTAL as u64);
 
         // Shuffle chunk order with a deterministic-ish swap so the test
         // exercises seek-write rather than sequential append. Linear
@@ -1784,10 +2181,7 @@ mod tests {
             write_chunk_to_handle(handle_id, offset, bytes).expect("write_chunk_to_handle");
         }
 
-        // Flush + close mirrors recv_close.
-        let mut file = recv_files().lock().unwrap().remove(&handle_id).unwrap();
-        file.flush().unwrap();
-        drop(file);
+        recv_close(handle_id).unwrap();
 
         // Read back and verify byte-for-byte. If any seek went wrong, this
         // catches it — the per-chunk checksum-via-pattern is precise.
@@ -1795,9 +2189,6 @@ mod tests {
         std::fs::File::open(&dest).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got.len(), TOTAL, "file size mismatch");
         assert_eq!(got, expected, "byte content mismatch — seek/offset bug?");
-
-        // Clean up.
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// Concurrent writes from multiple "channels" (the engine fans out
@@ -1818,18 +2209,8 @@ mod tests {
             }
         }
 
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-streaming-concurrent-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        file.set_len(TOTAL as u64).expect("set_len");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "concurrent.bin", TOTAL as u64);
 
         let expected_arc = std::sync::Arc::new(expected.clone());
         let mut handles = Vec::new();
@@ -1847,15 +2228,11 @@ mod tests {
         }
         for h in handles { h.join().unwrap(); }
 
-        let mut file = recv_files().lock().unwrap().remove(&handle_id).unwrap();
-        file.flush().unwrap();
-        drop(file);
+        recv_close(handle_id).unwrap();
 
         let mut got = Vec::with_capacity(TOTAL);
         std::fs::File::open(&dest).unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, expected, "concurrent writes corrupted file");
-
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// Wire file names must not escape the receive folder on Windows
@@ -1908,6 +2285,7 @@ mod tests {
             "w.website", "m.mht", "m.mhtml", "c.cer", "a.accde", "a.mdb", "x.xlam", "t.theme",
             "t.themepack", "s.searchConnector-ms", "archive.zip", "a.7z", "a.rar", "page.html",
             "img.svg", "m.docm", "m.xlsm", "photo.jpg.exe", "photo.jpg:evil.exe", "exe", "README",
+            "tool.app", "tool.command", "installer.pkg", "installer.dmg", "workflow.workflow",
         ] {
             assert!(!is_safe_to_open(Path::new(reveal)), "{reveal}");
         }
@@ -1919,24 +2297,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn folder_reveal_matches_the_platform_open_policy() {
+        assert_eq!(
+            should_reveal_path(&std::env::temp_dir()),
+            cfg!(target_os = "macos"),
+        );
+    }
+
+    #[test]
+    fn file_reveal_matches_safe_open_policy() {
+        let dir = std::env::temp_dir();
+        let safe = dir.join(format!("vorp-open-safe-{}.txt", std::process::id()));
+        let unsafe_file = dir.join(format!("vorp-open-unsafe-{}.exe", std::process::id()));
+        std::fs::write(&safe, b"x").unwrap();
+        std::fs::write(&unsafe_file, b"x").unwrap();
+        let result = (should_reveal_path(&safe), should_reveal_path(&unsafe_file));
+        let _ = std::fs::remove_file(&safe);
+        let _ = std::fs::remove_file(&unsafe_file);
+        assert_eq!(result, (false, true));
+    }
+
     /// Bytes past the size announced at open are refused.
     #[test]
     fn write_past_announced_size_is_rejected() {
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-overrun-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let file = std::fs::File::create(&dest).unwrap();
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
-        recv_paths().lock().unwrap().insert(handle_id, (dest.clone(), 10));
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, dest) = open_test_receive(&dir, "overrun.bin", 10);
         write_chunk_to_handle(handle_id, 0, b"0123456789").expect("in range");
         assert!(write_chunk_to_handle(handle_id, 5, b"0123456789").is_err());
         assert!(write_chunk_to_handle(handle_id, u64::MAX, b"x").is_err());
         recv_close(handle_id).expect("close");
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 10);
-        let _ = std::fs::remove_file(&dest);
     }
 
     /// recv_close behavior: writing after close must fail (handle removed
@@ -1944,23 +2335,120 @@ mod tests {
     /// in-flight writes.
     #[test]
     fn write_after_close_fails_with_invalid_handle() {
-        let dest = std::env::temp_dir().join(format!(
-            "vorp-after-close-{}-{}.bin",
-            std::process::id(),
-            RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_file(&dest);
-        let file = std::fs::OpenOptions::new()
-            .create(true).read(true).write(true).truncate(true)
-            .open(&dest).expect("open temp file");
-        let handle_id = RECV_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        recv_files().lock().unwrap().insert(handle_id, file);
+        let dir = tempfile::tempdir().unwrap();
+        let (handle_id, _) = open_test_receive(&dir, "closed.bin", 5);
 
         write_chunk_to_handle(handle_id, 0, b"hello").expect("first write ok");
         recv_close(handle_id).expect("close ok");
         let err = write_chunk_to_handle(handle_id, 5, b"world").unwrap_err();
         assert!(err.contains("invalid handle id"), "got: {}", err);
+    }
 
-        let _ = std::fs::remove_file(&dest);
+    fn open_test_receive(
+        dir: &tempfile::TempDir, name: &str, expected: u64,
+    ) -> (u64, std::path::PathBuf) {
+        open_receive_in_dir(&dir.path().canonicalize().unwrap(), name, expected).unwrap()
+    }
+
+    #[test]
+    fn queue_download_checks_announced_size_even_with_valid_http_length() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture", server.local_addr().unwrap());
+        let responder = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").unwrap();
+            }
+        });
+        for expected in [1, 10, 0] {
+            let result = tauri::async_runtime::block_on(stream_url_to_file(
+                &url, tempfile::tempfile().unwrap(), Some(expected),
+            ));
+            assert_eq!(result.is_ok(), expected == 1, "{result:?}");
+        }
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn receive_abort_cleans_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 10);
+        let (other, other_path) = open_test_receive(&dir, "incoming.bin", 5);
+        assert_eq!(other_path.file_name().unwrap(), "incoming (2).bin");
+        write_chunk_to_handle(id, 0, b"first").unwrap();
+        recv_abort(id).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_chunk_to_handle(id, 5, b"later").is_err());
+        recv_abort(id).unwrap();
+
+        let (id, retry_path) = open_test_receive(&dir, "incoming.bin", 5);
+        assert_eq!(retry_path, path);
+        write_chunk_to_handle(other, 0, b"other").unwrap();
+        write_chunk_to_handle(id, 0, b"retry").unwrap();
+        recv_close(other).unwrap();
+        recv_close(id).unwrap();
+        #[cfg(target_os = "macos")]
+        util::verify_downloaded(&path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"retry");
+        assert_eq!(std::fs::read(other_path).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn incomplete_receive_cannot_close_successfully() {
+        let dir = tempfile::tempdir().unwrap();
+        for writes in [None, Some((0, &b"early"[..])), Some((5, &b"later"[..]))] {
+            let (id, path) = open_test_receive(&dir, "incoming.bin", 10);
+            if let Some((offset, bytes)) = writes {
+                write_chunk_to_handle(id, offset, bytes).unwrap();
+            }
+            assert!(recv_close(id).is_err());
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 0);
+        recv_close(id).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receive_rejects_replaced_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 5);
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(write_chunk_to_handle(id, 0, b"hello").is_err());
+        recv_abort(id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        let (id, path) = open_test_receive(&dir, "incoming.bin", 5);
+        write_chunk_to_handle(id, 0, b"hello").unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(recv_close(id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receive_rejects_replaced_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, path) = open_test_receive(&dir, "selected/incoming.bin", 10);
+        let parent = path.parent().unwrap();
+        let original = dir.path().join("original");
+        std::fs::rename(parent, &original).unwrap();
+        std::fs::create_dir(parent).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(write_chunk_to_handle(id, 0, b"hello").is_err());
+        recv_abort(id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 0);
     }
 }

@@ -251,12 +251,136 @@ pub fn mark_downloaded(path: &Path) {
     ads.push(":Zone.Identifier");
     let _ = std::fs::write(std::path::PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
 }
-#[cfg(not(target_os = "windows"))]
+/// Direct receives are marked at creation on macOS, before writing any bytes.
+pub fn finish_download(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return verify_downloaded(path);
+    #[cfg(not(target_os = "macos"))]
+    mark_downloaded_checked(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mark_downloaded_checked(path: &Path) -> Result<(), String> {
+    mark_downloaded(path);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const QUARANTINE_AGENT: &str = "VORP";
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    // Launch Services declares these as CFStrings, toll-free bridged to NSString.
+    static kLSQuarantineAgentNameKey: &'static objc2_foundation::NSString;
+    static kLSQuarantineTypeKey: &'static objc2_foundation::NSString;
+    static kLSQuarantineTypeOtherDownload: &'static objc2_foundation::NSString;
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_url(path: &Path) -> Result<objc2::rc::Retained<objc2_foundation::NSURL>, String> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, ptr::NonNull};
+
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| format!("Could not inspect receive path for quarantine: {error}"))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Quarantine requires a regular file or directory".into());
+    }
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "Quarantine path contains a null byte")?;
+
+    // Foundation copies the NUL-terminated filesystem representation during this call.
+    Ok(unsafe {
+        objc2_foundation::NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+            NonNull::from(path.as_c_str()).cast(),
+            metadata.is_dir(),
+            None,
+        )
+    })
+}
+
+/// Write and verify quarantine metadata on a received file or directory.
+#[cfg(target_os = "macos")]
+pub fn mark_downloaded_checked(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSDictionary, NSString, NSURLQuarantinePropertiesKey};
+
+    objc2::rc::autoreleasepool(|_| {
+        let url = quarantine_url(path)?;
+        let agent = NSString::from_str(QUARANTINE_AGENT);
+        // The quarantine resource key accepts a dictionary of Launch Services properties.
+        unsafe {
+            let properties = NSDictionary::from_slices(
+                &[kLSQuarantineAgentNameKey, kLSQuarantineTypeKey],
+                &[&*agent, kLSQuarantineTypeOtherDownload],
+            );
+            url.setResourceValue_forKey_error(Some(&properties), NSURLQuarantinePropertiesKey)
+        }
+        .map_err(|error| format!("Could not set macOS quarantine metadata: {error}"))?;
+        Ok::<_, String>(())
+    })?;
+    verify_downloaded(path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_downloaded(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSDictionary, NSString, NSURLQuarantinePropertiesKey};
+
+    objc2::rc::autoreleasepool(|_| {
+        let url = quarantine_url(path)?;
+        let mut value = None;
+        // Use a fresh URL to check persisted metadata through Foundation.
+        unsafe { url.getResourceValue_forKey_error(&mut value, NSURLQuarantinePropertiesKey) }
+            .map_err(|error| format!("Could not read macOS quarantine metadata: {error}"))?;
+        let properties = value
+            .and_then(|value| value.downcast::<NSDictionary>().ok())
+            .ok_or("macOS quarantine metadata is missing")?;
+        let agent = properties
+            .objectForKey(unsafe { kLSQuarantineAgentNameKey })
+            .and_then(|value| value.downcast::<NSString>().ok());
+        if agent.as_deref() != Some(&*NSString::from_str(QUARANTINE_AGENT)) {
+            return Err("macOS quarantine agent was not persisted".into());
+        }
+        let kind = properties
+            .objectForKey(unsafe { kLSQuarantineTypeKey })
+            .and_then(|value| value.downcast::<NSString>().ok());
+        if kind.as_deref() != Some(unsafe { kLSQuarantineTypeOtherDownload }) {
+            return Err("macOS quarantine download type was not persisted".into());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn mark_downloaded(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quarantine_is_written_to_file_and_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("Example.app");
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("tést #.command");
+        std::fs::write(&file, b"inert fixture").unwrap();
+        let missing = fixture.path().join("missing");
+
+        for path in [&directory, &file] {
+            assert!(verify_downloaded(path).is_err());
+            mark_downloaded_checked(path).unwrap();
+            let mut attribute = [0; 256];
+            let length =
+                rustix::fs::getxattr(path, "com.apple.quarantine", &mut attribute[..]).unwrap();
+            assert!(length > 0);
+        }
+        assert!(mark_downloaded_checked(&missing).is_err());
+        std::os::unix::fs::symlink(&file, &missing).unwrap();
+        assert!(mark_downloaded_checked(&missing).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"inert fixture");
+    }
 
     #[test]
     fn upload_url_allow_list() {

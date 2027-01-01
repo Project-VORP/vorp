@@ -70,7 +70,7 @@ async function run() {
       readChunk: async (off, len) => {
         // serve from concatenated source
         const all = Buffer.concat(C.map(Buffer.from));
-        return all.buffer.slice(off, off + len);
+        return all.buffer.slice(all.byteOffset + off, all.byteOffset + off + len);
       },
     });
     const recvRes = await recvP;
@@ -97,7 +97,7 @@ async function run() {
     const allV2 = Buffer.concat(v2.map(Buffer.from));
     const sendRes = await deltaSend({
       manifest: m2, channel: sender,
-      readChunk: async (off, len) => allV2.buffer.slice(off, off + len),
+      readChunk: async (off, len) => allV2.buffer.slice(allV2.byteOffset + off, allV2.byteOffset + off + len),
     });
     const recvRes = await recvP;
     assert(sendRes.ok, "resend should succeed");
@@ -136,7 +136,7 @@ async function run() {
     let sawRatio = -1;
     const res = await deltaSend({
       manifest, channel: sender,
-      readChunk: async (off, len) => all.buffer.slice(off, off + len),
+      readChunk: async (off, len) => all.buffer.slice(all.byteOffset + off, all.byteOffset + off + len),
       onHandshake: ({ dedupRatio }) => { sawRatio = dedupRatio; return dedupRatio >= 0.5; },
     });
     assert(!res.ok && res.reason === "low-dedup", `novel file should abort, got ${JSON.stringify(res)}`);
@@ -161,7 +161,7 @@ async function run() {
     const allV2 = Buffer.concat(v2.map(Buffer.from));
     const res2 = await deltaSend({
       manifest: m2, channel: s2,
-      readChunk: async (off, len) => allV2.buffer.slice(off, off + len),
+      readChunk: async (off, len) => allV2.buffer.slice(allV2.byteOffset + off, allV2.byteOffset + off + len),
       onHandshake: ({ dedupRatio }) => dedupRatio >= 0.5,
     });
     const recvRes2 = await recvP2;
